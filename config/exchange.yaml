@@ -1,0 +1,14 @@
+# Параметры биржи и торгуемого инструмента
+exchange: bybit
+category: linear      # linear = USDT Perpetual
+symbol: BTCUSDT
+testnet: false          # используется только в Фазе 6+ для приватных эндпоинтов; kline публичный
+timeframe: 1h            # см. src/tradingbot/data/interval.py за поддерживаемыми значениями
+
+commission:
+  taker: 0.00055          # 0.055%, тариф Bybit по умолчанию без VIP
+  maker: 0.0002            # 0.02%
+
+slippage_pct: 0.0005        # 0.05%, применяется в бэктесте поверх цены исполнения
+
+backfill_start: "2020-03-25"  # начало истории USDT Perpetual BTC/USDT на Bybit
