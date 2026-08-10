@@ -36,7 +36,8 @@ def render_quality_report_html(report: DataQualityReport) -> str:
 <meta charset="utf-8">
 <title>Отчёт о качестве данных: {report.symbol} {report.timeframe}</title>
 <style>
-body {{ font-family: system-ui, sans-serif; margin: 2rem; color: #1f2328; }}
+:root {{ color-scheme: light; }}
+body {{ font-family: system-ui, sans-serif; margin: 2rem; color: #1f2328; background: #ffffff; }}
 table {{ border-collapse: collapse; margin: 1rem 0; width: 100%; }}
 td, th {{ border: 1px solid #d0d7de; padding: 6px 10px; text-align: left; font-size: 14px; }}
 .verdict {{ font-size: 1.4rem; font-weight: 700; color: {color}; }}

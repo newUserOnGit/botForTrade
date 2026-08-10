@@ -55,11 +55,22 @@ data/
   validator.py        # DataQualityReport: гэпы, дубликаты, нулевой объём, аномальные свечи
   storage.py            # parquet read/write, инициализация SQLite-схемы
   report.py              # HTML-рендер отчёта о качестве данных
+backtest/
+  engine.py             # событийный движок: SignalGenerator protocol, сигнал на баре i → исполнение по open(i+1)
+  metrics.py             # total return, CAGR, Sharpe, Sortino, max DD(+длительность), PF, win rate, expectancy;
+                          # sanity_warnings() — Sharpe>3 / DD<5% считается багом (см. жёсткие правила)
+  lookahead_check.py      # find_lookahead_bias(): сравнение сигналов на полном df и на урезанных срезах
+  report.py                # HTML-отчёт бэктеста (plotly): equity curve, drawdown, PnL-гистограмма, сделки на цене
 cli.py                    # единая точка входа (tradingbot ...)
 ```
 
+`SignalGenerator` — протокол стратегии (`generate(df, i) -> "long"|"short"|"flat"`), получает
+весь df целиком ради дешёвых векторизованных индикаторов; обязан использовать только
+`df.iloc[: i + 1]`. Это единственная связка с будущей Фазой 3 — конкретных стратегий
+(индикаторы/entry/exit, YAML-конфиги) в Фазе 2 намеренно ещё нет, поэтому `make backtest` /
+CLI-команда `tradingbot backtest` появятся вместе с первой реальной стратегией.
+
 Будущие фазы (ещё не реализованы):
-`backtest/` (событийный движок, look-ahead детектор, метрики, HTML-отчёт),
 `strategy/` (базовый класс + референсная стратегия),
 `validation/` (walk-forward, sensitivity, Monte Carlo),
 `risk/` (позиционный сайзинг, стопы, дневной лимит, kill-switch — отдельно от strategy),
@@ -81,7 +92,7 @@ cli.py                    # единая точка входа (tradingbot ...)
 
 - [x] Фаза 0 — вопросы, стек, структура согласованы.
 - [x] Фаза 1 — каркас, загрузчик данных, валидатор качества, SQLite-схема, CI (лог: `TODO.md`).
-- [ ] Фаза 2 — движок бэктеста.
+- [x] Фаза 2 — движок бэктеста (событийный, N→N+1), метрики, детектор look-ahead bias, HTML-отчёт.
 - [ ] Фаза 3 — стратегия.
 - [ ] Фаза 4 — walk-forward / sensitivity / Monte Carlo.
 - [ ] Фаза 5 — риск-менеджмент.
