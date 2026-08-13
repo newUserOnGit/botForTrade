@@ -1,4 +1,4 @@
-.PHONY: install fmt lint typecheck test data init-db backtest validate precommit
+.PHONY: install fmt lint typecheck test data init-db backtest validate dry-run precommit
 
 install:
 	uv sync
@@ -27,6 +27,9 @@ backtest:
 
 validate:
 	uv run tradingbot validate run
+
+dry-run:
+	uv run tradingbot live run
 
 precommit:
 	uv run pre-commit run --all-files

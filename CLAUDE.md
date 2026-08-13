@@ -38,14 +38,14 @@ dry-run → live. Стартовый капитал для расчётов: 100
 | `make init-db` | создать/актуализировать схему SQLite |
 | `make backtest` | `tradingbot backtest run` — бэктест с риск-менеджментом (`config/risk.yaml`) + HTML-отчёт. `--no-risk` — старое поведение Фаз 2-3 (вся equity, без стопа), для сравнения |
 | `make validate` | `tradingbot validate run` — walk-forward + sensitivity + Monte Carlo, вердикт PASS/FAIL. **Долго (~13 мин на полной истории BTC)** — гоняет сотни бэктестов по сетке параметров |
+| `make dry-run` | `tradingbot live run` — живой цикл на paper-брокере (безопасно, ключи не нужны). `--live` — реальные ордера, требует BYBIT_API_KEY/SECRET в `.env`, `dry_run: false` в `config/execution.yaml` И подтверждения в консоли |
 | `make lint` | `ruff check` |
 | `make typecheck` | `mypy` |
 | `make test` | `pytest` |
 | `make fmt` | автоформатирование (`ruff format` + `ruff check --fix`) |
 | `make precommit` | прогнать все pre-commit хуки |
 
-Дальнейшие фазы добавят `make report`, `make dry-run`, `make live`
-(live — только с явным флагом и подтверждением).
+Дальнейшие фазы добавят `make report` (Фаза 7).
 
 ## Архитектура (`src/tradingbot/`)
 
@@ -96,6 +96,29 @@ risk/
   risk_backtest.py                          # run_risk_managed_backtest(): тот же движок N->open(N+1), но
                                              # сайзинг/стоп через RiskManager; стоп проверяется каждый бар по
                                              # high/low, включая гэп через уровень и тот же бар, что и вход
+execution/
+  broker.py                                  # Protocol Broker (place_order/get_position/get_equity) —
+                                              # единый интерфейс для paper и real
+  paper_broker.py                             # PaperBroker: идемпотентность и позиция живут в SQLite
+                                               # (orders/trades/positions — переживают рестарт процесса),
+                                               # филл симулируется по reference_price+slippage+fee
+  bybit_broker.py                              # BybitBroker: orderLinkId=client_order_id, свой ретрай с
+                                                # экспоненциальным backoff поверх встроенного в pybit; при
+                                                # любой ошибке публикации ордера сверяется реальный статус
+                                                # по orderLinkId, а не гадание по тексту ошибки. НЕ проверен
+                                                # вживую (нет API-ключей) — см. TODO.md
+  reconciliation.py                             # reconcile_positions(): сверка биржа vs локальная БД при
+                                                 # старте; расхождение — сигнал не торговать
+  ws_client.py                                   # ReconnectingStream: реконнект с экспоненциальным backoff
+                                                  # (сбрасывается после удачного получения сообщений),
+                                                  # детект залипшего стрима по heartbeat-таймауту
+  live_trader.py                                  # run_decision_cycle(): сигнал -> RiskManager -> Broker,
+                                                   # детерминированный client_order_id (symbol+время бара)
+                                                   # для идемпотентности при рестарте на том же баре; halt
+                                                   # (kill-switch/дневной лимит) форсирует закрытие позиции
+                                                   # даже если сигнал стратегии не поменялся.
+                                                   # run_live_loop(): REST-поллинг (не WS) закрытых свечей —
+                                                   # часовой бар не требует WS для корректности решений
 cli.py                    # единая точка входа (tradingbot ...)
 ```
 
@@ -107,8 +130,7 @@ cli.py                    # единая точка входа (tradingbot ...)
 медленнее) собирает из них sticky-позицию и кэширует по `id(df)`.
 
 Будущие фазы (ещё не реализованы):
-`execution/` (paper/real брокер на pybit, идемпотентные ордера, реконнект WS, сверка при старте),
-`ops/` (Telegram-бот, structured logging, healthcheck).
+`ops/` (Telegram-бот, structured logging, healthcheck, systemd/деплой на VPS).
 
 ## Жёсткие правила проекта
 
@@ -116,8 +138,9 @@ cli.py                    # единая точка входа (tradingbot ...)
   (см. `FakeKlineClient` в `tests/unit/data/test_loader.py`).
 - Параметры стратегий и рисков — только из YAML-конфигов (`config/`), не в коде.
 - API-ключи только из `.env` (см. `.env.example`), никогда не логировать и не коммитить.
-- `dry_run` по умолчанию `true`; live включается только явным флагом и
-  подтверждением в консоли (реализуется в Фазе 6).
+- `dry_run` по умолчанию `true`; live включается тремя независимыми предохранителями:
+  явный флаг `--live`, `dry_run: false` в `config/execution.yaml`, подтверждение в
+  консоли (набрать символ инструмента). Реализовано в `cli.py::live_run`.
 - Плечо по умолчанию отключено (сейчас 1x). Никаких мартингейлов/усреднения без стопа.
 - Sharpe > 3 или просадка < 5% на бэктесте — считать багом, искать ошибку.
 
@@ -129,7 +152,8 @@ cli.py                    # единая точка входа (tradingbot ...)
 - [x] Фаза 3 — базовый класс Strategy, референсная EMA-crossover стратегия, CLI `backtest run`.
 - [x] Фаза 4 — walk-forward, sensitivity, Monte Carlo, вердикт PASS/FAIL (CLI `validate run`).
 - [x] Фаза 5 — риск-менеджмент: сайзинг от риска, стоп-лосс, дневной лимит, kill-switch.
-- [ ] Фаза 6 — исполнение и live.
+- [x] Фаза 6 — исполнение и live: paper/real брокер, идемпотентные ордера, реконнект WS,
+      сверка при старте, dry_run по умолчанию. BybitBroker не проверен вживую (нет ключей).
 - [ ] Фаза 7 — эксплуатация (Telegram, деплой, регрессионный CI).
 
 Подробный чеклист — в `TODO.md`.

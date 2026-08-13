@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import typer
@@ -15,6 +16,12 @@ from tradingbot.data.loader import BybitKlineClient, fetch_incremental
 from tradingbot.data.report import write_quality_report_html
 from tradingbot.data.storage import init_db, read_ohlcv_parquet
 from tradingbot.data.validator import validate_ohlcv
+from tradingbot.execution.broker import Broker
+from tradingbot.execution.bybit_broker import BybitBroker
+from tradingbot.execution.config import load_execution_config
+from tradingbot.execution.live_trader import DecisionResult, run_live_loop
+from tradingbot.execution.paper_broker import PaperBroker
+from tradingbot.execution.reconciliation import ReconciliationResult
 from tradingbot.risk.config import load_risk_config
 from tradingbot.risk.manager import RiskManager
 from tradingbot.risk.risk_backtest import run_risk_managed_backtest
@@ -27,6 +34,8 @@ from tradingbot.validation.sensitivity import run_sensitivity_analysis
 from tradingbot.validation.verdict import evaluate_thresholds
 from tradingbot.validation.walk_forward import run_walk_forward
 
+DEFAULT_INITIAL_CAPITAL = 10_000.0
+
 app = typer.Typer(
     add_completion=False,
     help="Автоматизированный торговый бот: данные, бэктест, валидация, live.",
@@ -37,6 +46,10 @@ backtest_app = typer.Typer(add_completion=False, help="Бэктест страт
 app.add_typer(backtest_app, name="backtest")
 validate_app = typer.Typer(add_completion=False, help="Walk-forward / sensitivity / Monte Carlo.")
 app.add_typer(validate_app, name="validate")
+live_app = typer.Typer(
+    add_completion=False, help="Live-исполнение: paper (dry-run) или реальные ордера."
+)
+app.add_typer(live_app, name="live")
 
 
 @data_app.command("pull")
@@ -297,6 +310,128 @@ def validate_run(
 
     if not verdict.passed:
         raise typer.Exit(code=1)
+
+
+@live_app.command("run")
+def live_run(
+    strategy_path: Path = typer.Option(
+        Path("config/strategies/example_ma_cross.yaml"), "--strategy", help="Конфиг стратегии"
+    ),
+    config_path: Path = typer.Option(
+        Path("config/exchange.yaml"), "--config", help="Путь к конфигу биржи"
+    ),
+    risk_config_path: Path = typer.Option(
+        Path("config/risk.yaml"), "--risk-config", help="Конфиг риск-менеджмента"
+    ),
+    execution_config_path: Path = typer.Option(
+        Path("config/execution.yaml"), "--execution-config", help="Конфиг исполнения"
+    ),
+    db_path: Path = typer.Option(Path("db/tradingbot.sqlite3"), "--db", help="Путь к файлу SQLite"),
+    initial_capital: float = typer.Option(
+        DEFAULT_INITIAL_CAPITAL, "--initial-capital", help="Стартовый капитал для paper-режима"
+    ),
+    live: bool = typer.Option(
+        False,
+        "--live",
+        help="Реальные ордера на бирже. Без этого флага всегда paper (dry-run), "
+        "независимо от config/execution.yaml.",
+    ),
+    max_iterations: int | None = typer.Option(
+        None, "--max-iterations", help="Ограничить число циклов опроса (для отладки/тестов)"
+    ),
+) -> None:
+    """Живой цикл: paper (dry-run, по умолчанию) или реальная торговля (--live).
+
+    Три независимых предохранителя перед реальными ордерами: явный флаг --live,
+    dry_run: false в config/execution.yaml, и подтверждение в консоли (нужно набрать
+    символ инструмента). Отсутствие любого из них — торговли не будет.
+    """
+    load_dotenv()
+    cfg = load_exchange_config(config_path)
+    risk_config = load_risk_config(risk_config_path)
+    execution_config = load_execution_config(execution_config_path)
+    params = load_ema_cross_params(strategy_path)
+    strategy = EmaCrossStrategy(params)
+
+    init_db(db_path)
+    broker: Broker
+
+    if live:
+        if execution_config.dry_run:
+            typer.echo(
+                "Передан --live, но в config/execution.yaml dry_run: true. "
+                "Live-торговля не включена — это осознанный второй предохранитель, "
+                "измените execution.yaml, если действительно собираетесь торговать реально."
+            )
+            raise typer.Exit(code=1)
+
+        typer.echo(f"ВНИМАНИЕ: сейчас будут исполняться РЕАЛЬНЫЕ ордера на Bybit для {cfg.symbol}.")
+        confirmation = typer.prompt(f"Наберите '{cfg.symbol}' для подтверждения")
+        if confirmation != cfg.symbol:
+            typer.echo("Подтверждение не совпало. Остановлено.")
+            raise typer.Exit(code=1)
+
+        api_key = os.environ.get("BYBIT_API_KEY")
+        api_secret = os.environ.get("BYBIT_API_SECRET")
+        if not api_key or not api_secret:
+            typer.echo(
+                "BYBIT_API_KEY / BYBIT_API_SECRET не заданы в окружении (.env). Остановлено."
+            )
+            raise typer.Exit(code=1)
+
+        broker = BybitBroker(
+            api_key=api_key,
+            api_secret=api_secret,
+            testnet=cfg.testnet,
+            category=cfg.category,
+            execution_config=execution_config,
+        )
+        mode = "LIVE"
+    else:
+        broker = PaperBroker(
+            db_path=db_path,
+            symbol=cfg.symbol,
+            strategy_name=params.model_dump_json(),
+            initial_capital=initial_capital,
+            taker_fee=cfg.commission.taker,
+            slippage_pct=cfg.slippage_pct,
+        )
+        mode = "dry-run (paper)"
+
+    initial_equity = broker.get_equity()
+    risk_manager = RiskManager(risk_config, initial_equity)
+    storage_path = Path("data/raw") / f"{cfg.symbol}_{cfg.timeframe}.parquet"
+
+    typer.echo(
+        f"Режим: {mode}. {cfg.symbol} {cfg.timeframe}, эквити={initial_equity:.2f}, "
+        f"опрос каждые {execution_config.poll_interval_sec}с."
+    )
+
+    def _log_reconciliation(result: ReconciliationResult) -> None:
+        if result.matches:
+            typer.echo(f"Сверка позиции: OK ({result.exchange_position.side})")
+        else:
+            typer.echo(f"РАСХОЖДЕНИЕ ПРИ СВЕРКЕ: {result.detail}. Торговля не начата.")
+
+    def _log_decision(result: DecisionResult) -> None:
+        suffix = f" ({result.reason})" if result.reason else ""
+        typer.echo(f"{result.bar_time} сигнал={result.signal} действие={result.action}{suffix}")
+
+    run_live_loop(
+        symbol=cfg.symbol,
+        timeframe=cfg.timeframe,
+        category=cfg.category,
+        backfill_start=cfg.backfill_start,
+        storage_path=storage_path,
+        db_path=db_path,
+        strategy=strategy,
+        risk_manager=risk_manager,
+        broker=broker,
+        poll_interval_sec=execution_config.poll_interval_sec,
+        on_reconciliation=_log_reconciliation,
+        on_decision=_log_decision,
+        max_iterations=max_iterations,
+    )
 
 
 def main() -> None:

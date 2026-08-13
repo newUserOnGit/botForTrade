@@ -1,0 +1,13 @@
+# Параметры исполнения. dry_run: true — обязательное значение по умолчанию,
+# live включается только явным флагом --live в CLI + подтверждением в консоли.
+dry_run: true
+
+poll_interval_sec: 30          # как часто проверять на новую закрытую свечу в цикле live/dry-run
+
+order_max_retries: 5              # ретраи ордера при сетевых/временных ошибках биржи
+order_retry_initial_delay_sec: 0.5
+order_retry_max_delay_sec: 30.0
+
+ws_reconnect_initial_delay_sec: 1.0   # реконнект вебсокета — экспоненциальный backoff
+ws_reconnect_max_delay_sec: 60.0
+ws_heartbeat_timeout_sec: 30.0          # нет сообщений дольше — стрим считается залипшим
