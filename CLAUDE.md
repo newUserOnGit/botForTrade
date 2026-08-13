@@ -36,14 +36,15 @@ dry-run → live. Стартовый капитал для расчётов: 100
 | `make install` | `uv sync` — установить зависимости |
 | `make data` | `tradingbot data pull` — дозагрузить историю OHLCV + отчёт о качестве данных |
 | `make init-db` | создать/актуализировать схему SQLite |
+| `make backtest` | `tradingbot backtest run` — бэктест референсной EMA-crossover стратегии + HTML-отчёт |
 | `make lint` | `ruff check` |
 | `make typecheck` | `mypy` |
 | `make test` | `pytest` |
 | `make fmt` | автоформатирование (`ruff format` + `ruff check --fix`) |
 | `make precommit` | прогнать все pre-commit хуки |
 
-Дальнейшие фазы добавят `make backtest`, `make validate`, `make report`,
-`make dry-run`, `make live` (live — только с явным флагом и подтверждением).
+Дальнейшие фазы добавят `make validate`, `make report`, `make dry-run`, `make live`
+(live — только с явным флагом и подтверждением).
 
 ## Архитектура (`src/tradingbot/`)
 
@@ -61,17 +62,23 @@ backtest/
                           # sanity_warnings() — Sharpe>3 / DD<5% считается багом (см. жёсткие правила)
   lookahead_check.py      # find_lookahead_bias(): сравнение сигналов на полном df и на урезанных срезах
   report.py                # HTML-отчёт бэктеста (plotly): equity curve, drawdown, PnL-гистограмма, сделки на цене
+strategy/
+  base.py                   # Strategy(ABC): indicators/entry_signals/exit_signals -> generate(df, i)
+                             # чистая функция от (df, i), sticky-позиция кэшируется по id(df) —
+                             # безопасно и для движка, и для find_lookahead_bias (см. докстринг класса)
+  ema_cross.py                # референсная стратегия: EMA(fast)/EMA(slow) кроссовер + трендовый
+                               # фильтр EMA(trend_filter); 3 параметра, без стопов/сайзинга (это risk/, Фаза 5)
 cli.py                    # единая точка входа (tradingbot ...)
 ```
 
-`SignalGenerator` — протокол стратегии (`generate(df, i) -> "long"|"short"|"flat"`), получает
-весь df целиком ради дешёвых векторизованных индикаторов; обязан использовать только
-`df.iloc[: i + 1]`. Это единственная связка с будущей Фазой 3 — конкретных стратегий
-(индикаторы/entry/exit, YAML-конфиги) в Фазе 2 намеренно ещё нет, поэтому `make backtest` /
-CLI-команда `tradingbot backtest` появятся вместе с первой реальной стратегией.
+`SignalGenerator` (`backtest/engine.py`) — протокол стратегии (`generate(df, i) -> "long"|"short"|"flat"`),
+получает весь df целиком ради дешёвых векторизованных индикаторов; обязан использовать
+только `df.iloc[: i + 1]`. `Strategy` (`strategy/base.py`) реализует этот протокол: подклассы
+переопределяют `indicators`/`entry_signals`/`exit_signals` векторно на весь df, а базовый класс
+одним проходом (numpy-массивы, не построчный pandas `.iat[]` — иначе на 50k+ барах ощутимо
+медленнее) собирает из них sticky-позицию и кэширует по `id(df)`.
 
 Будущие фазы (ещё не реализованы):
-`strategy/` (базовый класс + референсная стратегия),
 `validation/` (walk-forward, sensitivity, Monte Carlo),
 `risk/` (позиционный сайзинг, стопы, дневной лимит, kill-switch — отдельно от strategy),
 `execution/` (paper/real брокер на pybit, идемпотентные ордера, реконнект WS, сверка при старте),
@@ -93,7 +100,7 @@ CLI-команда `tradingbot backtest` появятся вместе с пер
 - [x] Фаза 0 — вопросы, стек, структура согласованы.
 - [x] Фаза 1 — каркас, загрузчик данных, валидатор качества, SQLite-схема, CI (лог: `TODO.md`).
 - [x] Фаза 2 — движок бэктеста (событийный, N→N+1), метрики, детектор look-ahead bias, HTML-отчёт.
-- [ ] Фаза 3 — стратегия.
+- [x] Фаза 3 — базовый класс Strategy, референсная EMA-crossover стратегия, CLI `backtest run`.
 - [ ] Фаза 4 — walk-forward / sensitivity / Monte Carlo.
 - [ ] Фаза 5 — риск-менеджмент.
 - [ ] Фаза 6 — исполнение и live.

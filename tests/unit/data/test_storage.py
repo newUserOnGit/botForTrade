@@ -11,9 +11,7 @@ from tradingbot.data.storage import empty_ohlcv_df, init_db, read_ohlcv_parquet,
 def test_write_read_roundtrip(tmp_path: Path) -> None:
     df = pd.DataFrame(
         {
-            "open_time": pd.to_datetime(
-                ["2024-01-01T00:00:00Z", "2024-01-01T01:00:00Z"], utc=True
-            ),
+            "open_time": pd.to_datetime(["2024-01-01T00:00:00Z", "2024-01-01T01:00:00Z"], utc=True),
             "open": [100.0, 101.0],
             "high": [102.0, 103.0],
             "low": [99.0, 100.0],

@@ -1,0 +1,7 @@
+# Референсная стратегия: EMA(fast)/EMA(slow) кроссовер с трендовым фильтром.
+# См. src/tradingbot/strategy/ema_cross.py
+name: ema_cross
+params:
+  fast_period: 20
+  slow_period: 50
+  trend_filter_period: 200
