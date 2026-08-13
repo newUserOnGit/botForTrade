@@ -15,6 +15,9 @@ from tradingbot.data.loader import BybitKlineClient, fetch_incremental
 from tradingbot.data.report import write_quality_report_html
 from tradingbot.data.storage import init_db, read_ohlcv_parquet
 from tradingbot.data.validator import validate_ohlcv
+from tradingbot.risk.config import load_risk_config
+from tradingbot.risk.manager import RiskManager
+from tradingbot.risk.risk_backtest import run_risk_managed_backtest
 from tradingbot.strategy.ema_cross import EmaCrossStrategy, load_ema_cross_params
 from tradingbot.validation.holdout import split_holdout
 from tradingbot.validation.monte_carlo import run_monte_carlo
@@ -96,12 +99,22 @@ def backtest_run(
     config_path: Path = typer.Option(
         Path("config/exchange.yaml"), "--config", help="Путь к конфигу биржи"
     ),
+    risk_config_path: Path = typer.Option(
+        Path("config/risk.yaml"), "--risk-config", help="Конфиг риск-менеджмента"
+    ),
+    no_risk: bool = typer.Option(
+        False,
+        "--no-risk",
+        help="Без риск-менеджмента: вся equity на сделку, без стопа (поведение Фазы 2-3, "
+        "для сравнения/отладки — не для решений о реальной торговле).",
+    ),
 ) -> None:
     """Прогоняет бэктест референсной EMA-crossover стратегии и пишет HTML-отчёт.
 
-    Перед запуском обязательно проверяет стратегию на look-ahead bias — расхождение
-    останавливает бэктест, чтобы не публиковать метрики по стратегии, которая
-    подсматривает в будущее.
+    По умолчанию сайзинг позиции и стоп-лосс считает RiskManager (config/risk.yaml) —
+    это тот же путь, которым будет торговать live-исполнение в Фазе 6. Перед запуском
+    обязательно проверяет стратегию на look-ahead bias — расхождение останавливает
+    бэктест, чтобы не публиковать метрики по стратегии, которая подсматривает в будущее.
     """
     cfg = load_exchange_config(config_path)
     params = load_ema_cross_params(strategy_path)
@@ -129,7 +142,17 @@ def backtest_run(
         slippage_pct=cfg.slippage_pct,
         warmup_bars=warmup_bars,
     )
-    result = run_backtest(df, strategy, config=backtest_config)
+
+    if no_risk:
+        typer.echo("Риск-менеджмент отключён (--no-risk): вся equity на сделку, без стопа.")
+        result = run_backtest(df, strategy, config=backtest_config)
+    else:
+        risk_config = load_risk_config(risk_config_path)
+        risk_manager = RiskManager(risk_config, backtest_config.initial_capital)
+        result = run_risk_managed_backtest(
+            df, strategy, risk_manager=risk_manager, backtest_config=backtest_config
+        )
+
     metrics = compute_metrics(result, timeframe=cfg.timeframe)
 
     for warning in sanity_warnings(metrics):

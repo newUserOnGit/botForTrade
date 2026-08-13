@@ -36,7 +36,7 @@ dry-run → live. Стартовый капитал для расчётов: 100
 | `make install` | `uv sync` — установить зависимости |
 | `make data` | `tradingbot data pull` — дозагрузить историю OHLCV + отчёт о качестве данных |
 | `make init-db` | создать/актуализировать схему SQLite |
-| `make backtest` | `tradingbot backtest run` — бэктест референсной EMA-crossover стратегии + HTML-отчёт |
+| `make backtest` | `tradingbot backtest run` — бэктест с риск-менеджментом (`config/risk.yaml`) + HTML-отчёт. `--no-risk` — старое поведение Фаз 2-3 (вся equity, без стопа), для сравнения |
 | `make validate` | `tradingbot validate run` — walk-forward + sensitivity + Monte Carlo, вердикт PASS/FAIL. **Долго (~13 мин на полной истории BTC)** — гоняет сотни бэктестов по сетке параметров |
 | `make lint` | `ruff check` |
 | `make typecheck` | `mypy` |
@@ -84,6 +84,18 @@ validation/
   holdout.py                           # split_holdout(): отрезает последние N месяцев ДО walk-forward/
                                         # sensitivity — финальный период, который не видит подбор параметров
   report.py                             # HTML-отчёт: таблица по окнам, OOS equity, heatmap, MC-гистограмма
+risk/
+  config.py                              # RiskConfig (config/risk.yaml): risk_per_trade_pct, stop_loss_pct,
+                                          # daily_loss_limit_pct, max_drawdown_kill_switch_pct,
+                                          # max_concurrent_positions, max_exposure_per_symbol_pct
+  manager.py                              # RiskManager: сайзинг от риска (qty = risk_amount/stop_distance),
+                                           # kill-switch по просадке от пика (необратим в рамках прогона —
+                                           # нужен новый RiskManager, т.е. "ручной перезапуск"), дневной лимит
+                                           # убытка (сбрасывается по календарному дню). Стратегия не знает
+                                           # про размер позиции/стопы — это принципиально отдельно от strategy/
+  risk_backtest.py                          # run_risk_managed_backtest(): тот же движок N->open(N+1), но
+                                             # сайзинг/стоп через RiskManager; стоп проверяется каждый бар по
+                                             # high/low, включая гэп через уровень и тот же бар, что и вход
 cli.py                    # единая точка входа (tradingbot ...)
 ```
 
@@ -95,7 +107,6 @@ cli.py                    # единая точка входа (tradingbot ...)
 медленнее) собирает из них sticky-позицию и кэширует по `id(df)`.
 
 Будущие фазы (ещё не реализованы):
-`risk/` (позиционный сайзинг, стопы, дневной лимит, kill-switch — отдельно от strategy),
 `execution/` (paper/real брокер на pybit, идемпотентные ордера, реконнект WS, сверка при старте),
 `ops/` (Telegram-бот, structured logging, healthcheck).
 
@@ -117,7 +128,7 @@ cli.py                    # единая точка входа (tradingbot ...)
 - [x] Фаза 2 — движок бэктеста (событийный, N→N+1), метрики, детектор look-ahead bias, HTML-отчёт.
 - [x] Фаза 3 — базовый класс Strategy, референсная EMA-crossover стратегия, CLI `backtest run`.
 - [x] Фаза 4 — walk-forward, sensitivity, Monte Carlo, вердикт PASS/FAIL (CLI `validate run`).
-- [ ] Фаза 5 — риск-менеджмент.
+- [x] Фаза 5 — риск-менеджмент: сайзинг от риска, стоп-лосс, дневной лимит, kill-switch.
 - [ ] Фаза 6 — исполнение и live.
 - [ ] Фаза 7 — эксплуатация (Telegram, деплой, регрессионный CI).
 
