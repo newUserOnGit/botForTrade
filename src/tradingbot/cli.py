@@ -16,6 +16,13 @@ from tradingbot.data.report import write_quality_report_html
 from tradingbot.data.storage import init_db, read_ohlcv_parquet
 from tradingbot.data.validator import validate_ohlcv
 from tradingbot.strategy.ema_cross import EmaCrossStrategy, load_ema_cross_params
+from tradingbot.validation.holdout import split_holdout
+from tradingbot.validation.monte_carlo import run_monte_carlo
+from tradingbot.validation.param_grid import build_param_grid
+from tradingbot.validation.report import write_validation_report_html
+from tradingbot.validation.sensitivity import run_sensitivity_analysis
+from tradingbot.validation.verdict import evaluate_thresholds
+from tradingbot.validation.walk_forward import run_walk_forward
 
 app = typer.Typer(
     add_completion=False,
@@ -25,6 +32,8 @@ data_app = typer.Typer(add_completion=False, help="Загрузка и пров�
 app.add_typer(data_app, name="data")
 backtest_app = typer.Typer(add_completion=False, help="Бэктест стратегии.")
 app.add_typer(backtest_app, name="backtest")
+validate_app = typer.Typer(add_completion=False, help="Walk-forward / sensitivity / Monte Carlo.")
+app.add_typer(validate_app, name="validate")
 
 
 @data_app.command("pull")
@@ -136,6 +145,135 @@ def backtest_run(
         f"Sharpe: {metrics.sharpe:.2f}, max DD: {metrics.max_drawdown_pct:.2f}%"
     )
     typer.echo(f"Отчёт: {report_path}")
+
+
+@validate_app.command("run")
+def validate_run(
+    strategy_path: Path = typer.Option(
+        Path("config/strategies/example_ma_cross.yaml"), "--strategy", help="Конфиг стратегии"
+    ),
+    config_path: Path = typer.Option(
+        Path("config/exchange.yaml"), "--config", help="Путь к конфигу биржи"
+    ),
+    train_months: int = typer.Option(12, "--train-months", help="Длина train-окна"),
+    test_months: int = typer.Option(3, "--test-months", help="Длина test-окна"),
+    holdout_months: int = typer.Option(
+        3,
+        "--holdout-months",
+        help="Последние N месяцев истории полностью исключаются из walk-forward и "
+        "sensitivity (не участвуют ни в подборе параметров, ни в их оценке). "
+        "0 — отключить.",
+    ),
+    mc_simulations: int = typer.Option(1000, "--mc-simulations", help="Число Monte Carlo прогонов"),
+) -> None:
+    """Полная валидация: walk-forward -> sensitivity -> Monte Carlo -> вердикт PASS/FAIL.
+
+    Вердикт считается по метрикам сшитого out-of-sample результата walk-forward (не по
+    бэктесту на всей истории — это дало бы оптимистичный, не проверенный результат).
+
+    Последние holdout_months данных вообще не передаются ни в walk-forward, ни в
+    sensitivity — это финальный период, который не должен видеть ни подбор параметров,
+    ни их оценка. Инструмент намеренно не проверяет на нём стратегию автоматически:
+    смысл holdout в том, чтобы посмотреть его один раз, осознанно, перед реальным
+    запуском — а не на каждом прогоне validate (иначе это просто ещё одно OOS-окно,
+    а не защита от переподгонки самого процесса оптимизации).
+    """
+    cfg = load_exchange_config(config_path)
+    base_params = load_ema_cross_params(strategy_path)
+    strategy = EmaCrossStrategy(base_params)
+    warmup_bars = base_params.trend_filter_period
+
+    storage_path = Path("data/raw") / f"{cfg.symbol}_{cfg.timeframe}.parquet"
+    df = read_ohlcv_parquet(storage_path)
+    if df.empty:
+        typer.echo("Нет данных — сначала выполните `tradingbot data pull`.")
+        raise typer.Exit(code=1)
+
+    typer.echo("Проверяю базовую стратегию на look-ahead bias...")
+    lookahead_result = find_lookahead_bias(strategy, df, warmup_bars=warmup_bars)
+    if not lookahead_result.passed:
+        typer.echo(
+            f"НАЙДЕН LOOK-AHEAD BIAS: {len(lookahead_result.mismatches)} расхождений. "
+            "Валидация остановлена."
+        )
+        raise typer.Exit(code=1)
+
+    df, holdout_df = split_holdout(df, holdout_months)
+    if not holdout_df.empty:
+        holdout_start = holdout_df["open_time"].iloc[0].date()
+        holdout_end = holdout_df["open_time"].iloc[-1].date()
+        typer.echo(
+            f"Holdout: последние {holdout_months} мес. ({holdout_start} - {holdout_end}, "
+            f"{len(holdout_df)} баров) исключены из walk-forward и sensitivity."
+        )
+
+    backtest_config = BacktestConfig(taker_fee=cfg.commission.taker, slippage_pct=cfg.slippage_pct)
+    grid_cells = build_param_grid(base_params)
+    grid_params = [params for _, _, params in grid_cells]
+
+    typer.echo(
+        f"Walk-forward: train={train_months}мес, test={test_months}мес, сетка={len(grid_params)}..."
+    )
+    wf_result = run_walk_forward(
+        df,
+        param_grid=grid_params,
+        timeframe=cfg.timeframe,
+        backtest_config=backtest_config,
+        train_months=train_months,
+        test_months=test_months,
+        indicator_buffer_bars=warmup_bars,
+    )
+    if not wf_result.windows or wf_result.combined_result is None:
+        typer.echo(
+            "Недостаточно истории для walk-forward: нужно минимум "
+            f"{train_months + test_months} месяцев данных."
+        )
+        raise typer.Exit(code=1)
+    combined_metrics = compute_metrics(wf_result.combined_result, timeframe=cfg.timeframe)
+
+    typer.echo("Sensitivity-анализ...")
+    sens_config = BacktestConfig(
+        taker_fee=cfg.commission.taker, slippage_pct=cfg.slippage_pct, warmup_bars=warmup_bars
+    )
+    sens_result = run_sensitivity_analysis(
+        df, base_params, timeframe=cfg.timeframe, backtest_config=sens_config
+    )
+
+    typer.echo("Monte Carlo...")
+    mc_result = run_monte_carlo(
+        wf_result.combined_result.trades,
+        initial_capital=backtest_config.initial_capital,
+        num_simulations=mc_simulations,
+        seed=42,
+    )
+
+    verdict = evaluate_thresholds(combined_metrics)
+
+    report_path = Path("reports") / f"validate_{cfg.symbol}_{cfg.timeframe}.html"
+    write_validation_report_html(
+        report_path,
+        symbol=cfg.symbol,
+        timeframe=cfg.timeframe,
+        verdict=verdict,
+        combined_metrics=combined_metrics,
+        wf_result=wf_result,
+        sens_result=sens_result,
+        mc_result=mc_result,
+    )
+
+    typer.echo(
+        f"OOS: сделок={combined_metrics.num_trades}, Sharpe={combined_metrics.sharpe:.2f}, "
+        f"max DD={combined_metrics.max_drawdown_pct:.2f}%, PF={combined_metrics.profit_factor:.2f}"
+    )
+    if sens_result.is_overfit:
+        typer.echo("ВНИМАНИЕ: похоже на переобучение — результат живёт в узкой точке параметров.")
+    typer.echo(f"Вердикт: {'PASS' if verdict.passed else 'FAIL'}")
+    for reason in verdict.reasons:
+        typer.echo(f"  - {reason}")
+    typer.echo(f"Отчёт: {report_path}")
+
+    if not verdict.passed:
+        raise typer.Exit(code=1)
 
 
 def main() -> None:

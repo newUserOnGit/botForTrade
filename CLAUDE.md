@@ -37,13 +37,14 @@ dry-run → live. Стартовый капитал для расчётов: 100
 | `make data` | `tradingbot data pull` — дозагрузить историю OHLCV + отчёт о качестве данных |
 | `make init-db` | создать/актуализировать схему SQLite |
 | `make backtest` | `tradingbot backtest run` — бэктест референсной EMA-crossover стратегии + HTML-отчёт |
+| `make validate` | `tradingbot validate run` — walk-forward + sensitivity + Monte Carlo, вердикт PASS/FAIL. **Долго (~13 мин на полной истории BTC)** — гоняет сотни бэктестов по сетке параметров |
 | `make lint` | `ruff check` |
 | `make typecheck` | `mypy` |
 | `make test` | `pytest` |
 | `make fmt` | автоформатирование (`ruff format` + `ruff check --fix`) |
 | `make precommit` | прогнать все pre-commit хуки |
 
-Дальнейшие фазы добавят `make validate`, `make report`, `make dry-run`, `make live`
+Дальнейшие фазы добавят `make report`, `make dry-run`, `make live`
 (live — только с явным флагом и подтверждением).
 
 ## Архитектура (`src/tradingbot/`)
@@ -68,6 +69,21 @@ strategy/
                              # безопасно и для движка, и для find_lookahead_bias (см. докстринг класса)
   ema_cross.py                # референсная стратегия: EMA(fast)/EMA(slow) кроссовер + трендовый
                                # фильтр EMA(trend_filter); 3 параметра, без стопов/сайзинга (это risk/, Фаза 5)
+validation/
+  param_grid.py                # 2D-сетка fast/slow_period вокруг базовых параметров (±10/20%,
+                                # trend_filter_period фиксирован) — общее пространство поиска
+                                # для sensitivity И для in-sample оптимизации в walk-forward
+  sensitivity.py                 # прогон по сетке, heatmap Sharpe, эвристика переобучения
+                                  # (результат живёт только в узкой точке параметров)
+  walk_forward.py                  # train(12мес)→test(3мес)→сдвиг; на train — перебор сетки по
+                                    # Sharpe, test строго out-of-sample; сшитая компаундящаяся
+                                    # OOS equity curve по всем окнам (см. докстринг run_walk_forward)
+  monte_carlo.py                     # перемешивание порядка реализованных сделок, распределение max DD
+  verdict.py                          # PASS/FAIL по порогам (сделок≥300, Sharpe>1.0, DD<20%, PF>1.3) —
+                                       # применяется к сшитому OOS walk-forward, не к бэктесту на всей истории
+  holdout.py                           # split_holdout(): отрезает последние N месяцев ДО walk-forward/
+                                        # sensitivity — финальный период, который не видит подбор параметров
+  report.py                             # HTML-отчёт: таблица по окнам, OOS equity, heatmap, MC-гистограмма
 cli.py                    # единая точка входа (tradingbot ...)
 ```
 
@@ -79,7 +95,6 @@ cli.py                    # единая точка входа (tradingbot ...)
 медленнее) собирает из них sticky-позицию и кэширует по `id(df)`.
 
 Будущие фазы (ещё не реализованы):
-`validation/` (walk-forward, sensitivity, Monte Carlo),
 `risk/` (позиционный сайзинг, стопы, дневной лимит, kill-switch — отдельно от strategy),
 `execution/` (paper/real брокер на pybit, идемпотентные ордера, реконнект WS, сверка при старте),
 `ops/` (Telegram-бот, structured logging, healthcheck).
@@ -101,7 +116,7 @@ cli.py                    # единая точка входа (tradingbot ...)
 - [x] Фаза 1 — каркас, загрузчик данных, валидатор качества, SQLite-схема, CI (лог: `TODO.md`).
 - [x] Фаза 2 — движок бэктеста (событийный, N→N+1), метрики, детектор look-ahead bias, HTML-отчёт.
 - [x] Фаза 3 — базовый класс Strategy, референсная EMA-crossover стратегия, CLI `backtest run`.
-- [ ] Фаза 4 — walk-forward / sensitivity / Monte Carlo.
+- [x] Фаза 4 — walk-forward, sensitivity, Monte Carlo, вердикт PASS/FAIL (CLI `validate run`).
 - [ ] Фаза 5 — риск-менеджмент.
 - [ ] Фаза 6 — исполнение и live.
 - [ ] Фаза 7 — эксплуатация (Telegram, деплой, регрессионный CI).
