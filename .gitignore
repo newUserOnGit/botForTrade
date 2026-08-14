@@ -16,6 +16,12 @@ data/raw/*.parquet
 
 reports/*
 !reports/.gitkeep
+# Baseline метрик бэктеста — зафиксированная точка сравнения для regression-check
+# в daily.yml (Фаза 7). Обновляется осознанно (`backtest run` + коммит), не автоматикой CI.
+!reports/backtest_baseline_*.json
+
+logs/*
+!logs/.gitkeep
 
 db/*.sqlite3
 *.log

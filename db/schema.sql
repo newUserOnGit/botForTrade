@@ -40,6 +40,15 @@ CREATE INDEX IF NOT EXISTS idx_equity_ts ON equity_snapshots (ts);
 -- trades.client_order_id — это ордер на ОТКРЫТИЕ; ордер на закрытие получает свой
 -- собственный client_order_id и тоже должен быть безопасен для повторной отправки
 -- (сетевой таймаут, рестарт процесса на том же баре) — для этого и нужна эта таблица.
+-- Единственная строка (id=1, UPSERT), обновляется на каждой итерации live-цикла
+-- (paper и live одинаково, в отличие от equity_snapshots) — источник для healthcheck.
+CREATE TABLE IF NOT EXISTS heartbeats (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    ts TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('paper', 'live')),
+    iteration INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS orders (
     client_order_id TEXT PRIMARY KEY,
     exchange_order_id TEXT,

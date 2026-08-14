@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import logging
 import os
+import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 
 import typer
@@ -22,6 +25,18 @@ from tradingbot.execution.config import load_execution_config
 from tradingbot.execution.live_trader import DecisionResult, run_live_loop
 from tradingbot.execution.paper_broker import PaperBroker
 from tradingbot.execution.reconciliation import ReconciliationResult
+from tradingbot.ops.baseline import load_baseline_metrics, write_baseline_metrics
+from tradingbot.ops.config import load_telegram_config
+from tradingbot.ops.daily_report import build_daily_report, format_daily_report_text
+from tradingbot.ops.heartbeat import is_stale, read_heartbeat, write_heartbeat
+from tradingbot.ops.logging_setup import configure_json_logging, log_event
+from tradingbot.ops.regression import compare_to_baseline
+from tradingbot.ops.telegram import (
+    HttpTelegramClient,
+    TelegramCommandListener,
+    TelegramNotifier,
+    TradingState,
+)
 from tradingbot.risk.config import load_risk_config
 from tradingbot.risk.manager import RiskManager
 from tradingbot.risk.risk_backtest import run_risk_managed_backtest
@@ -50,6 +65,10 @@ live_app = typer.Typer(
     add_completion=False, help="Live-исполнение: paper (dry-run) или реальные ордера."
 )
 app.add_typer(live_app, name="live")
+ops_app = typer.Typer(add_completion=False, help="Эксплуатация: healthcheck и т.п.")
+app.add_typer(ops_app, name="ops")
+report_app = typer.Typer(add_completion=False, help="Отчёты по live/paper исполнению.")
+app.add_typer(report_app, name="report")
 
 
 @data_app.command("pull")
@@ -176,11 +195,109 @@ def backtest_run(
         result, metrics, df, report_path, symbol=cfg.symbol, timeframe=cfg.timeframe
     )
 
+    if not no_risk:
+        baseline_path = Path("reports") / f"backtest_baseline_{cfg.symbol}_{cfg.timeframe}.json"
+        write_baseline_metrics(
+            baseline_path, symbol=cfg.symbol, timeframe=cfg.timeframe, metrics=metrics
+        )
+        typer.echo(
+            f"Бейзлайн для дневного автоотчёта обновлён: {baseline_path} "
+            "(--no-risk его не трогает, это не тот прогон, которым торгует live)."
+        )
+
     typer.echo(
         f"Сделок: {metrics.num_trades}, доходность: {metrics.total_return_pct:.2f}%, "
         f"Sharpe: {metrics.sharpe:.2f}, max DD: {metrics.max_drawdown_pct:.2f}%"
     )
     typer.echo(f"Отчёт: {report_path}")
+
+
+@backtest_app.command("regression-check")
+def backtest_regression_check(
+    strategy_path: Path = typer.Option(
+        Path("config/strategies/example_ma_cross.yaml"), "--strategy", help="Конфиг стратегии"
+    ),
+    config_path: Path = typer.Option(
+        Path("config/exchange.yaml"), "--config", help="Путь к конфигу биржи"
+    ),
+    risk_config_path: Path = typer.Option(
+        Path("config/risk.yaml"), "--risk-config", help="Конфиг риск-менеджмента"
+    ),
+    baseline_path: Path | None = typer.Option(
+        None, "--baseline", help="Путь к baseline JSON (по умолчанию reports/backtest_baseline_"
+        "{symbol}_{timeframe}.json, зафиксирован в git)"
+    ),
+    tolerance_pct: float = typer.Option(
+        25.0,
+        "--tolerance-pct",
+        help="Допустимое относительное отклонение метрики от committed baseline, %. "
+        "Намеренно щедрый допуск по умолчанию: это smoke-тест пайплайна для ежедневного "
+        "CI (daily.yml), не строгая статистика на один лишний день новых данных.",
+    ),
+) -> None:
+    """Прогоняет риск-managed бэктест на свежих данных и сравнивает метрики с
+    baseline, зафиксированным в git (reports/backtest_baseline_*.json). В отличие
+    от `backtest run`, НЕ перезаписывает baseline — обновление baseline это
+    осознанное решение человека (снова прогнать `backtest run` и закоммитить), не
+    автоматика CI. Используется в .github/workflows/daily.yml."""
+    cfg = load_exchange_config(config_path)
+    params = load_ema_cross_params(strategy_path)
+    strategy = EmaCrossStrategy(params)
+
+    storage_path = Path("data/raw") / f"{cfg.symbol}_{cfg.timeframe}.parquet"
+    df = read_ohlcv_parquet(storage_path)
+    if df.empty:
+        typer.echo("Нет данных — сначала выполните `tradingbot data pull`.")
+        raise typer.Exit(code=1)
+
+    warmup_bars = params.trend_filter_period
+    lookahead_result = find_lookahead_bias(strategy, df, warmup_bars=warmup_bars)
+    if not lookahead_result.passed:
+        typer.echo(
+            f"НАЙДЕН LOOK-AHEAD BIAS: {len(lookahead_result.mismatches)} расхождений. "
+            "Регрессионная проверка остановлена."
+        )
+        raise typer.Exit(code=1)
+
+    backtest_config = BacktestConfig(
+        taker_fee=cfg.commission.taker, slippage_pct=cfg.slippage_pct, warmup_bars=warmup_bars
+    )
+    risk_config = load_risk_config(risk_config_path)
+    risk_manager = RiskManager(risk_config, backtest_config.initial_capital)
+    result = run_risk_managed_backtest(
+        df, strategy, risk_manager=risk_manager, backtest_config=backtest_config
+    )
+    metrics = compute_metrics(result, timeframe=cfg.timeframe)
+
+    resolved_baseline_path = baseline_path or (
+        Path("reports") / f"backtest_baseline_{cfg.symbol}_{cfg.timeframe}.json"
+    )
+    baseline = load_baseline_metrics(resolved_baseline_path)
+    if baseline is None:
+        typer.echo(
+            f"Baseline не найден: {resolved_baseline_path}. Запустите `tradingbot backtest run` "
+            "и закоммитьте получившийся файл — без него не с чем сравнивать."
+        )
+        raise typer.Exit(code=1)
+
+    deviations = compare_to_baseline(metrics, baseline, tolerance_pct=tolerance_pct)
+    for deviation in deviations:
+        status = "OK" if deviation.within_tolerance else "ПРЕВЫШЕНО"
+        typer.echo(
+            f"{deviation.name}: baseline={deviation.baseline:.3f} факт={deviation.actual:.3f} "
+            f"[{status}, допуск ±{tolerance_pct:.0f}%]"
+        )
+
+    failed = [d for d in deviations if not d.within_tolerance]
+    if failed:
+        typer.echo(
+            f"РЕГРЕССИЯ: {len(failed)} метрик(и) вышли за допуск. Если отклонение ожидаемо "
+            "(например, из-за новых данных или рыночных условий) — прогоните "
+            "`tradingbot backtest run` и осознанно закоммитьте обновлённый baseline."
+        )
+        raise typer.Exit(code=1)
+
+    typer.echo("Регрессия не обнаружена.")
 
 
 @validate_app.command("run")
@@ -339,6 +456,12 @@ def live_run(
     max_iterations: int | None = typer.Option(
         None, "--max-iterations", help="Ограничить число циклов опроса (для отладки/тестов)"
     ),
+    log_path: Path = typer.Option(
+        Path("logs/tradingbot.jsonl"), "--log-path", help="Файл структурных JSON-логов решений"
+    ),
+    telegram_config_path: Path = typer.Option(
+        Path("config/telegram.yaml"), "--telegram-config", help="Конфиг Telegram-бота"
+    ),
 ) -> None:
     """Живой цикл: paper (dry-run, по умолчанию) или реальная торговля (--live).
 
@@ -347,6 +470,7 @@ def live_run(
     символ инструмента). Отсутствие любого из них — торговли не будет.
     """
     load_dotenv()
+    logger = configure_json_logging(log_path=log_path)
     cfg = load_exchange_config(config_path)
     risk_config = load_risk_config(risk_config_path)
     execution_config = load_execution_config(execution_config_path)
@@ -407,31 +531,212 @@ def live_run(
         f"опрос каждые {execution_config.poll_interval_sec}с."
     )
 
+    broker_mode = "live" if live else "paper"
+
+    telegram_config = load_telegram_config(telegram_config_path)
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    telegram_enabled = bool(telegram_config.enabled and bot_token and chat_id)
+
+    state: TradingState | None = None
+    notifier: TelegramNotifier | None = None
+    listener: TelegramCommandListener | None = None
+
+    if telegram_enabled:
+        assert bot_token is not None
+        assert chat_id is not None
+        client = HttpTelegramClient(bot_token)
+        notifier = TelegramNotifier(client=client, chat_id=chat_id, logger=logger)
+        state = TradingState(
+            symbol=cfg.symbol,
+            mode=broker_mode,
+            broker=broker,
+            risk_manager=risk_manager,
+            db_path=db_path,
+        )
+        listener = TelegramCommandListener(
+            client=client,
+            allowed_chat_id=chat_id,
+            state=state,
+            poll_interval_sec=telegram_config.command_poll_interval_sec,
+            logger=logger,
+        )
+    elif telegram_config.enabled and (not bot_token or not chat_id):
+        typer.echo(
+            "Telegram включён в config/telegram.yaml, но TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID "
+            "не заданы в .env — алерты и команды недоступны, торговля продолжится без них."
+        )
+
     def _log_reconciliation(result: ReconciliationResult) -> None:
         if result.matches:
             typer.echo(f"Сверка позиции: OK ({result.exchange_position.side})")
+            log_event(logger, "reconciliation", ok=True, side=result.exchange_position.side)
         else:
             typer.echo(f"РАСХОЖДЕНИЕ ПРИ СВЕРКЕ: {result.detail}. Торговля не начата.")
+            log_event(
+                logger, "reconciliation", level=logging.ERROR, ok=False, detail=result.detail
+            )
+            if notifier is not None:
+                notifier.send(
+                    f"⚠️ Расхождение при сверке позиции: {result.detail}. Торговля не начата."
+                )
 
     def _log_decision(result: DecisionResult) -> None:
         suffix = f" ({result.reason})" if result.reason else ""
         typer.echo(f"{result.bar_time} сигнал={result.signal} действие={result.action}{suffix}")
+        level = logging.WARNING if result.action == "rejected" else logging.INFO
+        log_event(
+            logger,
+            "decision",
+            level=level,
+            bar_time=str(result.bar_time),
+            symbol=cfg.symbol,
+            mode=broker_mode,
+            signal=result.signal,
+            action=result.action,
+            reason=result.reason,
+        )
+        if state is None or notifier is None:
+            return
+        if result.action == "closed" and result.reason == "остановлено риск-менеджером":
+            cause = "kill-switch" if risk_manager.kill_switch_triggered else "дневной лимит убытка"
+            if state.should_alert(f"halt:{cause}"):
+                notifier.send(f"🛑 Позиция закрыта принудительно: сработал {cause}.")
+        elif result.action == "rejected":
+            if state.should_alert(f"rejected:{result.reason}"):
+                notifier.send(f"⚠️ Ордер отклонён: {result.reason}")
+        else:
+            state.should_alert(None)  # сбрасывает дедупликацию halt/reject после нормализации
 
-    run_live_loop(
-        symbol=cfg.symbol,
-        timeframe=cfg.timeframe,
-        category=cfg.category,
-        backfill_start=cfg.backfill_start,
-        storage_path=storage_path,
-        db_path=db_path,
-        strategy=strategy,
-        risk_manager=risk_manager,
-        broker=broker,
-        poll_interval_sec=execution_config.poll_interval_sec,
-        on_reconciliation=_log_reconciliation,
-        on_decision=_log_decision,
-        max_iterations=max_iterations,
+    def _write_heartbeat(iteration: int) -> None:
+        write_heartbeat(db_path, mode=broker_mode, iteration=iteration)
+
+    def _snapshot_live_equity(equity: float) -> None:
+        # PaperBroker пишет свои снимки сама (см. run_live_loop); этот колбэк — для
+        # брокеров без своей локальной БД (BybitBroker), нужен дневному автоотчёту и
+        # /pnl в Telegram одинаково для paper и live.
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "INSERT INTO equity_snapshots (ts, equity, mode) VALUES (?, ?, ?)",
+                (datetime.now(UTC).isoformat(), equity, broker_mode),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    if listener is not None and notifier is not None:
+        listener.start()
+        notifier.send(
+            f"🟢 Бот запущен: {cfg.symbol} {cfg.timeframe}, режим={mode}, "
+            f"эквити={initial_equity:.2f}"
+        )
+
+    try:
+        run_live_loop(
+            symbol=cfg.symbol,
+            timeframe=cfg.timeframe,
+            category=cfg.category,
+            backfill_start=cfg.backfill_start,
+            storage_path=storage_path,
+            db_path=db_path,
+            strategy=strategy,
+            risk_manager=risk_manager,
+            broker=broker,
+            poll_interval_sec=execution_config.poll_interval_sec,
+            on_reconciliation=_log_reconciliation,
+            on_decision=_log_decision,
+            on_heartbeat=_write_heartbeat,
+            on_equity_snapshot=_snapshot_live_equity,
+            is_trading_paused=(state.is_paused if state is not None else (lambda: False)),
+            max_iterations=max_iterations,
+        )
+    finally:
+        if listener is not None and notifier is not None:
+            notifier.send(f"🔴 Бот остановлен: {cfg.symbol}, режим={mode}")
+            listener.stop()
+
+
+@report_app.command("daily")
+def report_daily(
+    config_path: Path = typer.Option(
+        Path("config/exchange.yaml"), "--config", help="Путь к конфигу биржи"
+    ),
+    db_path: Path = typer.Option(Path("db/tradingbot.sqlite3"), "--db", help="Путь к файлу SQLite"),
+    mode: str = typer.Option(
+        "paper", "--mode", help="Какой режим отчитывать: paper или live"
+    ),
+    baseline_path: Path | None = typer.Option(
+        None,
+        "--baseline",
+        help="Путь к baseline JSON. По умолчанию reports/backtest_baseline_"
+        "{symbol}_{timeframe}.json, пишется `tradingbot backtest run`.",
+    ),
+    telegram_config_path: Path = typer.Option(
+        Path("config/telegram.yaml"), "--telegram-config", help="Конфиг Telegram-бота"
+    ),
+    no_telegram: bool = typer.Option(
+        False, "--no-telegram", help="Не отправлять отчёт в Telegram, только вывести в консоль."
+    ),
+) -> None:
+    """Сделки за сегодня, PnL, отклонение от бэктест-бейзлайна. Предназначено для
+    ежедневного запуска через cron/systemd timer на VPS (см. deploy/systemd/)."""
+    load_dotenv()
+    if mode not in ("paper", "live"):
+        typer.echo("--mode должен быть paper или live")
+        raise typer.Exit(code=1)
+
+    cfg = load_exchange_config(config_path)
+    resolved_baseline_path = baseline_path or (
+        Path("reports") / f"backtest_baseline_{cfg.symbol}_{cfg.timeframe}.json"
     )
+
+    init_db(db_path)
+    report = build_daily_report(
+        db_path, symbol=cfg.symbol, mode=mode, baseline_path=resolved_baseline_path
+    )
+    text = format_daily_report_text(report)
+    typer.echo(text)
+
+    if no_telegram:
+        return
+
+    telegram_config = load_telegram_config(telegram_config_path)
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    if telegram_config.enabled and bot_token and chat_id:
+        TelegramNotifier(client=HttpTelegramClient(bot_token), chat_id=chat_id).send(text)
+
+
+@ops_app.command("healthcheck")
+def ops_healthcheck(
+    db_path: Path = typer.Option(Path("db/tradingbot.sqlite3"), "--db", help="Путь к файлу SQLite"),
+    max_age_sec: float = typer.Option(
+        180.0,
+        "--max-age-sec",
+        help="Максимальный допустимый возраст последнего heartbeat (сек). По умолчанию "
+        "6x poll_interval_sec из config/execution.yaml (30с) — с запасом на временные "
+        "задержки сети, не на зависший процесс.",
+    ),
+) -> None:
+    """Проверяет, что live-цикл (paper или live) жив: свежий heartbeat в БД.
+
+    Код возврата 0 — жив, 1 — heartbeat отсутствует или устарел. Предназначено для
+    Docker HEALTHCHECK и systemd/мониторинга на VPS, не выводит ничего кроме итога.
+    """
+    heartbeat = read_heartbeat(db_path)
+    if heartbeat is None:
+        typer.echo("heartbeat отсутствует — live-цикл ещё не запускался или БД пуста")
+        raise typer.Exit(code=1)
+
+    if is_stale(heartbeat, max_age_sec=max_age_sec):
+        typer.echo(
+            f"heartbeat устарел: последний в {heartbeat.ts.isoformat()} "
+            f"(режим={heartbeat.mode}, итерация={heartbeat.iteration})"
+        )
+        raise typer.Exit(code=1)
+
+    typer.echo(f"OK: heartbeat {heartbeat.ts.isoformat()} (режим={heartbeat.mode})")
 
 
 def main() -> None:

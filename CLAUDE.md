@@ -39,13 +39,13 @@ dry-run → live. Стартовый капитал для расчётов: 100
 | `make backtest` | `tradingbot backtest run` — бэктест с риск-менеджментом (`config/risk.yaml`) + HTML-отчёт. `--no-risk` — старое поведение Фаз 2-3 (вся equity, без стопа), для сравнения |
 | `make validate` | `tradingbot validate run` — walk-forward + sensitivity + Monte Carlo, вердикт PASS/FAIL. **Долго (~13 мин на полной истории BTC)** — гоняет сотни бэктестов по сетке параметров |
 | `make dry-run` | `tradingbot live run` — живой цикл на paper-брокере (безопасно, ключи не нужны). `--live` — реальные ордера, требует BYBIT_API_KEY/SECRET в `.env`, `dry_run: false` в `config/execution.yaml` И подтверждения в консоли |
+| `make report` | `tradingbot report daily` — сделки/PnL за сегодня, отклонение от бэктест-бейзлайна, дублируется в Telegram (если настроен) |
+| `make healthcheck` | `tradingbot ops healthcheck` — жив ли live-цикл (свежий heartbeat в БД), код возврата 0/1 |
 | `make lint` | `ruff check` |
 | `make typecheck` | `mypy` |
 | `make test` | `pytest` |
 | `make fmt` | автоформатирование (`ruff format` + `ruff check --fix`) |
 | `make precommit` | прогнать все pre-commit хуки |
-
-Дальнейшие фазы добавят `make report` (Фаза 7).
 
 ## Архитектура (`src/tradingbot/`)
 
@@ -119,6 +119,35 @@ execution/
                                                    # даже если сигнал стратегии не поменялся.
                                                    # run_live_loop(): REST-поллинг (не WS) закрытых свечей —
                                                    # часовой бар не требует WS для корректности решений
+ops/
+  logging_setup.py                         # JSON-логгер: одна строка на событие
+                                            # (decision/reconciliation/алерты), stdout + файл
+  heartbeat.py                              # heartbeats (SQLite, одна UPSERT-строка): пишется
+                                             # на каждой итерации опроса, не только при новом
+                                             # решении — сигнал healthcheck "процесс жив"
+  config.py                                  # TelegramConfig (config/telegram.yaml)
+  telegram.py                                 # HttpTelegramClient поверх urllib (без новой
+                                               # зависимости), TelegramNotifier (алерты,
+                                               # дедупликация повторов), TradingState +
+                                               # TelegramCommandListener (/status /positions
+                                               # /pnl /stop /start, long-polling в потоке,
+                                               # реагирует только на свой chat_id; /stop —
+                                               # пауза новых входов, НЕ форс-закрытие позиции
+                                               # и НЕ остановка процесса)
+  pnl.py                                       # PnL по изменению equity_snapshots
+                                                # (mark-to-market) — работает для live тоже,
+                                                # в отличие от сумм по trades (BybitBroker не
+                                                # пишет сделки в локальную SQLite, Фаза 6)
+  baseline.py                                   # снимок метрик бэктеста в reports/
+                                                 # backtest_baseline_{symbol}_{timeframe}.json,
+                                                 # пишется `backtest run`, единственное
+                                                 # исключение из reports/* в .gitignore
+  daily_report.py                                # сделки/PnL за день + грубое отклонение от
+                                                  # ожидания из CAGR бэктеста (не строгая
+                                                  # статистика на один день)
+  regression.py                                   # сравнение свежего бэктеста с committed
+                                                   # baseline для daily.yml, щедрый допуск —
+                                                   # smoke-тест пайплайна, не строгий тест
 cli.py                    # единая точка входа (tradingbot ...)
 ```
 
@@ -128,9 +157,6 @@ cli.py                    # единая точка входа (tradingbot ...)
 переопределяют `indicators`/`entry_signals`/`exit_signals` векторно на весь df, а базовый класс
 одним проходом (numpy-массивы, не построчный pandas `.iat[]` — иначе на 50k+ барах ощутимо
 медленнее) собирает из них sticky-позицию и кэширует по `id(df)`.
-
-Будущие фазы (ещё не реализованы):
-`ops/` (Telegram-бот, structured logging, healthcheck, systemd/деплой на VPS).
 
 ## Жёсткие правила проекта
 
@@ -154,6 +180,9 @@ cli.py                    # единая точка входа (tradingbot ...)
 - [x] Фаза 5 — риск-менеджмент: сайзинг от риска, стоп-лосс, дневной лимит, kill-switch.
 - [x] Фаза 6 — исполнение и live: paper/real брокер, идемпотентные ордера, реконнект WS,
       сверка при старте, dry_run по умолчанию. BybitBroker не проверен вживую (нет ключей).
-- [ ] Фаза 7 — эксплуатация (Telegram, деплой, регрессионный CI).
+- [x] Фаза 7 — эксплуатация: структурные JSON-логи, Telegram-бот (алерты + команды
+      /status /positions /pnl /stop /start, проверено вживую с реальным токеном),
+      heartbeat/healthcheck, ежедневный автоотчёт, systemd + скрипт деплоя на VPS
+      (не проверен вживую — нет арендованного VPS), `daily.yml` регрессионный CI.
 
 Подробный чеклист — в `TODO.md`.

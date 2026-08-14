@@ -3,9 +3,21 @@ services:
     build: .
     env_file:
       - .env
+    restart: unless-stopped
     volumes:
       - ./data:/app/data
       - ./reports:/app/reports
       - ./db:/app/db
       - ./config:/app/config
+      - ./logs:/app/logs
     command: ["--help"]
+    healthcheck:
+      # heartbeat пишется на каждой итерации live-цикла (poll_interval_sec=30 по
+      # умолчанию), 180с даёт запас в 6 циклов на временные сетевые задержки, не на
+      # реально зависший процесс. Неприменим к command ["--help"] — тут вступает в
+      # силу только когда command переопределён на `live run` в реальном деплое.
+      test: ["CMD", "tradingbot", "ops", "healthcheck", "--max-age-sec", "180"]
+      interval: 60s
+      timeout: 10s
+      start_period: 60s
+      retries: 3

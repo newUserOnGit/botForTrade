@@ -352,6 +352,80 @@ def test_live_loop_does_not_reprocess_same_closed_bar(tmp_path: Path) -> None:
     assert len(decisions) == 1
 
 
+def test_live_loop_calls_heartbeat_every_iteration_even_without_new_bar(tmp_path: Path) -> None:
+    db_path = tmp_path / "test.sqlite3"
+    init_db(db_path, schema_path=Path("db/schema.sql"))
+    storage_path = tmp_path / "BTCUSDT_1h.parquet"
+
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    candles = _hourly_candles(start, 5)
+    broker = FakeBroker(
+        position=BrokerPosition(symbol="BTCUSDT", side="flat", qty=0.0, entry_price=None),
+        equity=10_000.0,
+    )
+    heartbeats: list[int] = []
+    fake_now = start + timedelta(hours=4, minutes=30)  # не меняется между итерациями
+
+    run_live_loop(
+        symbol="BTCUSDT",
+        timeframe="1h",
+        category="linear",
+        backfill_start=date(2024, 1, 1),
+        storage_path=storage_path,
+        db_path=db_path,
+        strategy=FakeStrategy("long"),
+        risk_manager=_risk_manager(),
+        broker=broker,
+        poll_interval_sec=0.01,
+        on_heartbeat=heartbeats.append,
+        max_iterations=3,
+        sleep=lambda _: None,
+        now_fn=lambda: fake_now,
+        kline_client=FakeKlineClient(candles),
+    )
+
+    assert heartbeats == [0, 1, 2]
+
+
+def test_live_loop_calls_on_equity_snapshot_when_broker_has_no_own_method(
+    tmp_path: Path,
+) -> None:
+    """FakeBroker (как BybitBroker) не умеет снимать эквити сам — должен сработать
+    общий колбэк on_equity_snapshot, а не тихо ничего не произойти."""
+    db_path = tmp_path / "test.sqlite3"
+    init_db(db_path, schema_path=Path("db/schema.sql"))
+    storage_path = tmp_path / "BTCUSDT_1h.parquet"
+
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    candles = _hourly_candles(start, 5)
+    broker = FakeBroker(
+        position=BrokerPosition(symbol="BTCUSDT", side="flat", qty=0.0, entry_price=None),
+        equity=12_345.0,
+    )
+    snapshots: list[float] = []
+    fake_now = start + timedelta(hours=4, minutes=30)
+
+    run_live_loop(
+        symbol="BTCUSDT",
+        timeframe="1h",
+        category="linear",
+        backfill_start=date(2024, 1, 1),
+        storage_path=storage_path,
+        db_path=db_path,
+        strategy=FakeStrategy("flat"),
+        risk_manager=_risk_manager(),
+        broker=broker,
+        poll_interval_sec=0.01,
+        on_equity_snapshot=snapshots.append,
+        max_iterations=1,
+        sleep=lambda _: None,
+        now_fn=lambda: fake_now,
+        kline_client=FakeKlineClient(candles),
+    )
+
+    assert snapshots == [12_345.0]
+
+
 def test_live_loop_records_equity_snapshot_for_paper_broker(tmp_path: Path) -> None:
     from tradingbot.execution.paper_broker import PaperBroker
 

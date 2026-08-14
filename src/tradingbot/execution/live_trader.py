@@ -41,6 +41,7 @@ def run_decision_cycle(
     broker: Broker,
     symbol: str,
     reference_price: float,
+    trading_paused: bool = False,
 ) -> DecisionResult:
     """Один цикл принятия решения на последнем (закрытом!) баре df: сигнал стратегии
     -> сверка с текущей позицией у брокера -> RiskManager -> ордер.
@@ -56,6 +57,11 @@ def run_decision_cycle(
     может исполниться частично, поэтому следующий цикл сначала перечитает
     подтверждённую позицию у брокера и только тогда решит, открывать ли новую. Для
     часового таймфрейма разница в один цикл ожидания не критична, а безопаснее.
+
+    trading_paused (управляется командой /stop в Telegram, см. ops/telegram.py) блокирует
+    только НОВЫЕ входы — в отличие от halted (kill-switch/дневной лимит), она не
+    закрывает уже открытую позицию принудительно. Удалённая команда не должна иметь
+    больше власти над риском, чем встроенный риск-менеджмент.
     """
     i = len(df) - 1
     bar_time = df["open_time"].iloc[i]
@@ -83,6 +89,13 @@ def run_decision_cycle(
         )
 
     if position.side == "flat" and target != "flat":
+        if trading_paused:
+            return DecisionResult(
+                bar_time=bar_time,
+                signal=target,
+                action="rejected",
+                reason="торговля приостановлена (/stop в Telegram)",
+            )
         decision = risk_manager.can_open_position(equity)
         if not decision.allowed:
             return DecisionResult(
@@ -125,6 +138,9 @@ def run_live_loop(
     poll_interval_sec: float,
     on_reconciliation: Callable[[ReconciliationResult], None] = lambda r: None,
     on_decision: Callable[[DecisionResult], None] = lambda r: None,
+    on_heartbeat: Callable[[int], None] = lambda iteration: None,
+    on_equity_snapshot: Callable[[float], None] = lambda equity: None,
+    is_trading_paused: Callable[[], bool] = lambda: False,
     max_iterations: int | None = None,
     sleep: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -141,9 +157,16 @@ def run_live_loop(
     проверить: часовой бар не требует WS для правильности решений, REST-поллинга
     раз в poll_interval_sec достаточно и надёжнее для MVP.
 
-    После каждого нового решения пишет снимок эквити в БД (equity_snapshots) — но
-    только если у брокера есть метод snapshot_equity (сейчас — только PaperBroker;
-    у BybitBroker нет своей локальной БД, реальный баланс и так на бирже).
+    После каждого нового решения пишет снимок эквити в БД (equity_snapshots): если у
+    брокера есть свой метод snapshot_equity (сейчас — только PaperBroker, у него
+    equity_snapshots — часть его собственной модели данных), используется он; иначе
+    (BybitBroker — нет своей локальной БД, реальный баланс и так на бирже) вызывается
+    on_equity_snapshot(equity) — общий колбэк, которым cli.py пишет тот же снимок для
+    live, нужный для дневного автоотчёта и /pnl в Telegram (Фаза 7).
+
+    on_heartbeat вызывается на КАЖДОЙ итерации опроса, а не только при новом решении —
+    это сигнал "процесс жив и опрашивает биржу", нужен для healthcheck одинаково для
+    paper и live.
     """
     reconciliation = reconcile_positions(broker, symbol, db_path)
     on_reconciliation(reconciliation)
@@ -180,6 +203,7 @@ def run_live_loop(
                     broker=broker,
                     symbol=symbol,
                     reference_price=reference_price,
+                    trading_paused=is_trading_paused(),
                 )
                 on_decision(result)
                 last_processed_bar = latest_closed_bar
@@ -187,7 +211,10 @@ def run_live_loop(
                 snapshot_equity = getattr(broker, "snapshot_equity", None)
                 if snapshot_equity is not None:
                     snapshot_equity(reference_price=reference_price)
+                else:
+                    on_equity_snapshot(broker.get_equity(reference_price=reference_price))
 
+        on_heartbeat(iteration)
         iteration += 1
         if max_iterations is not None and iteration >= max_iterations:
             break

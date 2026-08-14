@@ -1,0 +1,19 @@
+[Unit]
+# Реальный супервижн контейнера (перезапуск при падении, при перезагрузке VPS)
+# делает `restart: unless-stopped` в docker-compose.yml + включённый на автозапуск
+# docker.service — этот unit НЕ дублирует их, а только даёт systemctl start/stop/
+# status/enable как единообразную обёртку поверх `docker compose`.
+Description=tradingbot (Docker Compose wrapper)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/tradingbot
+ExecStart=/usr/bin/docker compose up -d --remove-orphans
+ExecStop=/usr/bin/docker compose down
+
+[Install]
+WantedBy=multi-user.target

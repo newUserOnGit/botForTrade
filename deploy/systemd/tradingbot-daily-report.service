@@ -1,0 +1,13 @@
+[Unit]
+# Разовый прогон `tradingbot report daily` в контейнере из того же образа, что и
+# основной бот — не требует, чтобы основной сервис был запущен, читает только
+# SQLite (db/) через тот же volume. --mode paper по умолчанию: для VPS,
+# торгующего реально (--live), поменяйте на --mode live в ExecStart ниже.
+Description=tradingbot: ежедневный автоотчёт (сделки/PnL/отклонение от бэктеста)
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/tradingbot
+ExecStart=/usr/bin/docker compose run --rm bot report daily --mode paper

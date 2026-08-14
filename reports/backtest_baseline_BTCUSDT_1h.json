@@ -1,0 +1,11 @@
+{
+  "symbol": "BTCUSDT",
+  "timeframe": "1h",
+  "generated_at": "2026-08-14T16:39:33.013143+00:00",
+  "total_return_pct": -14.240518411344693,
+  "cagr_pct": -2.382958995728346,
+  "sharpe": -0.35479925172058024,
+  "max_drawdown_pct": -21.547626453727098,
+  "profit_factor": 0.8560796387925055,
+  "num_trades": 257
+}

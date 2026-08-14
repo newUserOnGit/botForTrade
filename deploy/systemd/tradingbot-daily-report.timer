@@ -1,0 +1,10 @@
+[Unit]
+Description=Ежедневный автоотчёт tradingbot — раз в сутки в 00:05 UTC
+
+[Timer]
+OnCalendar=*-*-* 00:05:00
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

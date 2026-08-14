@@ -1,0 +1,6 @@
+# Telegram-бот (Фаза 7). Токен и chat_id — в .env (TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID),
+# секреты в YAML не хранятся. enabled: false — бот работает как обычно, но без Telegram
+# (алерты только в лог, команды /status и т.п. недоступны).
+enabled: true
+
+command_poll_interval_sec: 2.0   # long-polling getUpdates: как долго ждать новых команд за раз

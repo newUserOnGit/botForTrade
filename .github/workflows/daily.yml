@@ -1,0 +1,44 @@
+name: Daily
+
+on:
+  schedule:
+    - cron: "15 3 * * *"  # ~03:15 UTC ежедневно
+  workflow_dispatch: {}
+
+jobs:
+  data-and-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --all-groups
+
+      # Инкрементальная докачка (data/loader.py): кэш переживает между запусками,
+      # каждый день дозагружается только новый хвост, а не вся история заново.
+      - name: Restore cached OHLCV data
+        uses: actions/cache@v4
+        with:
+          path: data/raw
+          key: ohlcv-${{ hashFiles('config/exchange.yaml') }}-${{ github.run_id }}
+          restore-keys: |
+            ohlcv-${{ hashFiles('config/exchange.yaml') }}-
+
+      - name: Pull latest OHLCV data (публичный эндпоинт, ключи не нужны)
+        run: uv run tradingbot data pull
+
+      - name: Regression backtest vs committed baseline
+        run: uv run tradingbot backtest regression-check
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-reports
+          path: reports/
+          retention-days: 14
