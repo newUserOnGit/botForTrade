@@ -205,6 +205,99 @@ def test_kill_switch_force_closes_open_position_despite_matching_signal() -> Non
     assert broker.orders[0].reduce_only is True
 
 
+def test_capital_limit_clamps_equity_used_for_sizing() -> None:
+    broker = FakeBroker(
+        position=BrokerPosition(symbol="BTCUSDT", side="flat", qty=0.0, entry_price=None),
+        equity=10_000.0,
+    )
+
+    result = run_decision_cycle(
+        df=_df(),
+        strategy=FakeStrategy("long"),
+        risk_manager=_risk_manager(),
+        broker=broker,
+        symbol="BTCUSDT",
+        reference_price=100.0,
+        capital_limit=1_000.0,
+    )
+
+    assert result.action == "opened"
+    # без capital_limit qty был бы 25.0 (см. test_opens_position_when_flat_and_signal_appears)
+    assert broker.orders[0].qty == pytest.approx(2.5)
+
+
+def test_duration_expired_force_closes_despite_matching_signal() -> None:
+    broker = FakeBroker(
+        position=BrokerPosition(symbol="BTCUSDT", side="long", qty=1.0, entry_price=100.0),
+        equity=10_000.0,
+    )
+    df = _df()
+    bar_time = df["open_time"].iloc[-1]
+
+    result = run_decision_cycle(
+        df=df,
+        strategy=FakeStrategy("long"),
+        risk_manager=_risk_manager(),
+        broker=broker,
+        symbol="BTCUSDT",
+        reference_price=100.0,
+        position_opened_at=bar_time - pd.Timedelta(hours=5),
+        max_position_duration=pd.Timedelta(hours=4),
+    )
+
+    assert result.action == "closed"
+    assert result.reason == "истёк лимит времени сделки"
+    assert broker.orders[0].reduce_only is True
+
+
+def test_duration_not_yet_expired_does_not_force_close() -> None:
+    broker = FakeBroker(
+        position=BrokerPosition(symbol="BTCUSDT", side="long", qty=1.0, entry_price=100.0),
+        equity=10_000.0,
+    )
+    df = _df()
+    bar_time = df["open_time"].iloc[-1]
+
+    result = run_decision_cycle(
+        df=df,
+        strategy=FakeStrategy("long"),
+        risk_manager=_risk_manager(),
+        broker=broker,
+        symbol="BTCUSDT",
+        reference_price=100.0,
+        position_opened_at=bar_time - pd.Timedelta(hours=1),
+        max_position_duration=pd.Timedelta(hours=4),
+    )
+
+    assert result.action == "none"
+    assert broker.orders == []
+
+
+def test_halted_reason_takes_priority_over_duration_expired() -> None:
+    broker = FakeBroker(
+        position=BrokerPosition(symbol="BTCUSDT", side="long", qty=1.0, entry_price=100.0),
+        equity=10_000.0,
+    )
+    rm = _risk_manager()
+    rm.kill_switch_triggered = True
+    df = _df()
+    bar_time = df["open_time"].iloc[-1]
+
+    result = run_decision_cycle(
+        df=df,
+        strategy=FakeStrategy("long"),
+        risk_manager=rm,
+        broker=broker,
+        symbol="BTCUSDT",
+        reference_price=100.0,
+        position_opened_at=bar_time - pd.Timedelta(hours=5),
+        max_position_duration=pd.Timedelta(hours=4),
+    )
+
+    assert result.action == "closed"
+    assert result.reason == "остановлено риск-менеджером"
+
+
 def test_client_order_id_is_deterministic_for_same_bar() -> None:
     bar_time = pd.Timestamp("2024-01-01T00:00:00Z")
 
@@ -424,6 +517,90 @@ def test_live_loop_calls_on_equity_snapshot_when_broker_has_no_own_method(
     )
 
     assert snapshots == [12_345.0]
+
+
+def test_position_timer_mark_read_clear_roundtrip(tmp_path: Path) -> None:
+    from tradingbot.execution.live_trader import (
+        _clear_position_timer,
+        _mark_position_opened,
+        _read_position_opened_at,
+    )
+
+    db_path = tmp_path / "test.sqlite3"
+    init_db(db_path, schema_path=Path("db/schema.sql"))
+    opened_at = pd.Timestamp("2024-01-01T00:00:00Z")
+
+    assert _read_position_opened_at(db_path, symbol="BTCUSDT", mode="paper") is None
+
+    _mark_position_opened(db_path, symbol="BTCUSDT", mode="paper", opened_at=opened_at)
+    assert _read_position_opened_at(db_path, symbol="BTCUSDT", mode="paper") == opened_at
+
+    _clear_position_timer(db_path, symbol="BTCUSDT")
+    assert _read_position_opened_at(db_path, symbol="BTCUSDT", mode="paper") is None
+
+
+def test_live_loop_builds_strategy_from_agent_settings_and_tracks_position_timer(
+    tmp_path: Path,
+) -> None:
+    """get_agent_settings (Фаза 8) должен полностью переопределять переданную strategy —
+    здесь передан FakeStrategy("flat"), который никогда бы не открыл позицию, но
+    реальная EmaCrossStrategy, собранная из settings на монотонно растущих закрытиях,
+    открывает long. Плюс проверяет, что position_timers обновился на "opened"."""
+    from tradingbot.execution.agent_settings import AgentSettings
+    from tradingbot.execution.live_trader import _read_position_opened_at
+    from tradingbot.execution.paper_broker import PaperBroker
+
+    db_path = tmp_path / "test.sqlite3"
+    init_db(db_path, schema_path=Path("db/schema.sql"))
+    storage_path = tmp_path / "BTCUSDT_1h.parquet"
+
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    candles = _hourly_candles(start, 10)  # закрытия монотонно растут: 100.5..109.5
+    broker = PaperBroker(
+        db_path=db_path,
+        symbol="BTCUSDT",
+        strategy_name="test",
+        initial_capital=10_000.0,
+        taker_fee=0.0,
+        slippage_pct=0.0,
+    )
+    settings = AgentSettings(
+        symbol="BTCUSDT",
+        fast_period=2,
+        slow_period=3,
+        trend_filter_period=4,
+        risk_per_trade_pct=0.005,
+        stop_loss_pct=0.02,
+        capital_limit_usd=None,
+        duration_preset="24h",
+        updated_at=datetime.now(UTC),
+    )
+    fake_now = start + timedelta(hours=9, minutes=30)
+    decisions: list[DecisionResult] = []
+
+    run_live_loop(
+        symbol="BTCUSDT",
+        timeframe="1h",
+        category="linear",
+        backfill_start=date(2024, 1, 1),
+        storage_path=storage_path,
+        db_path=db_path,
+        strategy=FakeStrategy("flat"),
+        risk_manager=_risk_manager(),
+        broker=broker,
+        poll_interval_sec=0.01,
+        on_decision=decisions.append,
+        get_agent_settings=lambda: settings,
+        get_broker_mode=lambda: "paper",
+        max_iterations=9,
+        sleep=lambda _: None,
+        now_fn=lambda: fake_now,
+        kline_client=FakeKlineClient(candles),
+    )
+
+    opened = [d for d in decisions if d.action == "opened"]
+    assert len(opened) == 1
+    assert _read_position_opened_at(db_path, symbol="BTCUSDT", mode="paper") == opened[0].bar_time
 
 
 def test_live_loop_records_equity_snapshot_for_paper_broker(tmp_path: Path) -> None:

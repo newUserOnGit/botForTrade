@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import contextlib
+import sqlite3
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Protocol
 
 from pybit.exceptions import FailedRequestError, InvalidRequestError
@@ -84,6 +88,7 @@ class BybitBroker:
         execution_config: ExecutionConfig,
         sleep: Callable[[float], None] = time.sleep,
         http_client: BybitHttpClient | None = None,
+        db_path: Path | None = None,
     ) -> None:
         self._http: BybitHttpClient = http_client or HTTP(
             api_key=api_key, api_secret=api_secret, testnet=testnet
@@ -91,6 +96,10 @@ class BybitBroker:
         self._category = category
         self._config = execution_config
         self._sleep = sleep
+        # db_path (Фаза 8) — только для best-effort лога в trades ради экрана истории
+        # сделок в Telegram (ops/trade_history.py). Источник истины для equity/позиции
+        # остаётся биржа (get_wallet_balance/get_positions), см. _record_local_trade.
+        self._db_path = db_path
 
     def place_order(
         self, request: OrderRequest, *, reference_price: float | None = None
@@ -109,11 +118,14 @@ class BybitBroker:
                     reduceOnly=request.reduce_only,
                 )
                 order_id = response.get("result", {}).get("orderId")
-                return self._fetch_order_status(request.client_order_id, order_id)
+                result = self._fetch_order_status(request.client_order_id, order_id)
+                self._record_local_trade(request, result)
+                return result
 
             except InvalidRequestError as exc:
                 existing = self._try_fetch_order_status(request.client_order_id)
                 if existing is not None:
+                    self._record_local_trade(request, existing)
                     return existing
                 return OrderResult(
                     client_order_id=request.client_order_id,
@@ -127,6 +139,7 @@ class BybitBroker:
             except FailedRequestError:
                 existing = self._try_fetch_order_status(request.client_order_id)
                 if existing is not None:
+                    self._record_local_trade(request, existing)
                     return existing
                 if attempt >= self._config.order_max_retries:
                     raise
@@ -194,3 +207,59 @@ class BybitBroker:
         if not result_list:
             raise RuntimeError("не удалось получить баланс кошелька с биржи")
         return float(result_list[0]["totalEquity"])
+
+    def _record_local_trade(self, request: OrderRequest, result: OrderResult) -> None:
+        """Best-effort лог в trades ТОЛЬКО для экрана истории сделок в Telegram (Фаза 8,
+        ops/trade_history.py) — не источник истины для equity/позиции (та остаётся
+        get_wallet_balance/get_positions, см. выше). Любая ошибка здесь молча
+        проглатывается: локальный лог не должен ронять и не должен ретраить реальную
+        торговлю, которая уже состоялась на бирже."""
+        if self._db_path is None or result.filled_qty <= 0:
+            return
+        with contextlib.suppress(Exception):
+            self._write_local_trade(request, result)
+
+    def _write_local_trade(self, request: OrderRequest, result: OrderResult) -> None:
+        assert self._db_path is not None
+        conn = sqlite3.connect(self._db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            now = datetime.now(UTC).isoformat()
+            fill_price = result.avg_fill_price or 0.0
+
+            if request.reduce_only:
+                open_trade = conn.execute(
+                    """SELECT * FROM trades WHERE symbol = ? AND mode = 'live' AND status = 'open'
+                       ORDER BY opened_at DESC LIMIT 1""",
+                    (request.symbol,),
+                ).fetchone()
+                if open_trade is None:
+                    return
+                entry_price = open_trade["entry_price"]
+                if open_trade["side"] == "buy":
+                    pnl = result.filled_qty * (fill_price - entry_price)
+                else:
+                    pnl = result.filled_qty * (entry_price - fill_price)
+                conn.execute(
+                    """UPDATE trades SET exit_price = ?, closed_at = ?, pnl = ?, status = 'closed'
+                       WHERE client_order_id = ?""",
+                    (fill_price, now, pnl, open_trade["client_order_id"]),
+                )
+            else:
+                conn.execute(
+                    """INSERT OR IGNORE INTO trades
+                       (client_order_id, symbol, side, qty, entry_price, opened_at, fee, status,
+                        strategy, mode)
+                       VALUES (?, ?, ?, ?, ?, ?, 0, 'open', 'bybit-live', 'live')""",
+                    (
+                        request.client_order_id,
+                        request.symbol,
+                        request.side,
+                        result.filled_qty,
+                        fill_price,
+                        now,
+                    ),
+                )
+            conn.commit()
+        finally:
+            conn.close()

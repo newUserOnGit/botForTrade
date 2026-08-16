@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
 from pybit.exceptions import FailedRequestError, InvalidRequestError
 
+from tradingbot.data.storage import init_db
 from tradingbot.execution.broker import OrderRequest, OrderStatus
 from tradingbot.execution.bybit_broker import BybitBroker
 from tradingbot.execution.config import ExecutionConfig
@@ -85,7 +88,11 @@ class FakeHttpClient:
 
 
 def _broker(
-    http: FakeHttpClient, *, sleep: Callable[[float], None] = lambda _: None, **overrides: Any
+    http: FakeHttpClient,
+    *,
+    sleep: Callable[[float], None] = lambda _: None,
+    db_path: Path | None = None,
+    **overrides: Any,
 ) -> BybitBroker:
     return BybitBroker(
         api_key="x",
@@ -95,6 +102,7 @@ def _broker(
         execution_config=_execution_config(**overrides),
         sleep=sleep,
         http_client=http,
+        db_path=db_path,
     )
 
 
@@ -243,3 +251,135 @@ def test_get_equity_reads_wallet_balance() -> None:
     broker = _broker(http)
 
     assert broker.get_equity() == pytest.approx(12345.67)
+
+
+# --- best-effort лог в trades для экрана истории (Фаза 8) ---------------------------
+
+
+def _db(tmp_path: Path) -> Path:
+    db_path = tmp_path / "test.sqlite3"
+    init_db(db_path, schema_path=Path("db/schema.sql"))
+    return db_path
+
+
+def _trades_rows(db_path: Path) -> list[sqlite3.Row]:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        return conn.execute("SELECT * FROM trades WHERE mode = 'live'").fetchall()
+    finally:
+        conn.close()
+
+
+def test_place_order_without_db_path_does_not_write_locally(tmp_path: Path) -> None:
+    http = FakeHttpClient()
+    http.order_history["oid-1"] = {
+        "orderId": "exch-1",
+        "orderLinkId": "oid-1",
+        "orderStatus": "Filled",
+        "cumExecQty": "1.0",
+        "avgPrice": "100.5",
+    }
+    broker = _broker(http)  # db_path=None по умолчанию
+
+    broker.place_order(OrderRequest(client_order_id="oid-1", symbol="BTCUSDT", side="buy", qty=1.0))
+
+    db_path = _db(tmp_path)  # пустая БД — просто чтобы убедиться, что broker её не тронул
+    assert _trades_rows(db_path) == []
+
+
+def test_place_order_open_fill_writes_local_trade_row(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    http = FakeHttpClient()
+    http.order_history["oid-1"] = {
+        "orderId": "exch-1",
+        "orderLinkId": "oid-1",
+        "orderStatus": "Filled",
+        "cumExecQty": "1.0",
+        "avgPrice": "100.5",
+    }
+    broker = _broker(http, db_path=db_path)
+
+    broker.place_order(OrderRequest(client_order_id="oid-1", symbol="BTCUSDT", side="buy", qty=1.0))
+
+    rows = _trades_rows(db_path)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "open"
+    assert rows[0]["side"] == "buy"
+    assert rows[0]["entry_price"] == pytest.approx(100.5)
+
+
+def test_place_order_close_fill_updates_open_row_with_pnl(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    http = FakeHttpClient()
+    http.order_history["oid-open"] = {
+        "orderId": "exch-1",
+        "orderLinkId": "oid-open",
+        "orderStatus": "Filled",
+        "cumExecQty": "1.0",
+        "avgPrice": "100.0",
+    }
+    http.order_history["oid-close"] = {
+        "orderId": "exch-2",
+        "orderLinkId": "oid-close",
+        "orderStatus": "Filled",
+        "cumExecQty": "1.0",
+        "avgPrice": "110.0",
+    }
+    broker = _broker(http, db_path=db_path)
+    broker.place_order(
+        OrderRequest(client_order_id="oid-open", symbol="BTCUSDT", side="buy", qty=1.0)
+    )
+
+    broker.place_order(
+        OrderRequest(
+            client_order_id="oid-close", symbol="BTCUSDT", side="sell", qty=1.0, reduce_only=True
+        )
+    )
+
+    rows = _trades_rows(db_path)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "closed"
+    assert rows[0]["pnl"] == pytest.approx(10.0)
+
+
+def test_place_order_close_fill_without_open_row_is_ignored(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    http = FakeHttpClient()
+    http.order_history["oid-close"] = {
+        "orderId": "exch-1",
+        "orderLinkId": "oid-close",
+        "orderStatus": "Filled",
+        "cumExecQty": "1.0",
+        "avgPrice": "110.0",
+    }
+    broker = _broker(http, db_path=db_path)
+
+    broker.place_order(
+        OrderRequest(
+            client_order_id="oid-close", symbol="BTCUSDT", side="sell", qty=1.0, reduce_only=True
+        )
+    )
+
+    assert _trades_rows(db_path) == []
+
+
+def test_local_logging_failure_does_not_break_place_order(tmp_path: Path) -> None:
+    """db_path указывает на несуществующую директорию — sqlite3.connect упадёт, но это
+    не должно повлиять на результат уже состоявшегося реального ордера."""
+    http = FakeHttpClient()
+    http.order_history["oid-1"] = {
+        "orderId": "exch-1",
+        "orderLinkId": "oid-1",
+        "orderStatus": "Filled",
+        "cumExecQty": "1.0",
+        "avgPrice": "100.5",
+    }
+    broken_db_path = tmp_path / "does-not-exist" / "test.sqlite3"
+    broker = _broker(http, db_path=broken_db_path)
+
+    result = broker.place_order(
+        OrderRequest(client_order_id="oid-1", symbol="BTCUSDT", side="buy", qty=1.0)
+    )
+
+    assert result.status == OrderStatus.FILLED

@@ -19,7 +19,9 @@ from tradingbot.data.loader import BybitKlineClient, fetch_incremental
 from tradingbot.data.report import write_quality_report_html
 from tradingbot.data.storage import init_db, read_ohlcv_parquet
 from tradingbot.data.validator import validate_ohlcv
+from tradingbot.execution.agent_settings import default_agent_settings, load_agent_settings
 from tradingbot.execution.broker import Broker
+from tradingbot.execution.broker_switch import BrokerSwitch
 from tradingbot.execution.bybit_broker import BybitBroker
 from tradingbot.execution.config import load_execution_config
 from tradingbot.execution.live_trader import DecisionResult, run_live_loop
@@ -466,8 +468,13 @@ def live_run(
     """Живой цикл: paper (dry-run, по умолчанию) или реальная торговля (--live).
 
     Три независимых предохранителя перед реальными ордерами: явный флаг --live,
-    dry_run: false в config/execution.yaml, и подтверждение в консоли (нужно набрать
-    символ инструмента). Отсутствие любого из них — торговли не будет.
+    dry_run: false в config/execution.yaml, и явное подтверждение. Отсутствие любого
+    из них — торговли не будет. Третий предохранитель (Фаза 8) выглядит по-разному в
+    зависимости от Telegram: если Telegram выключен — как раньше, набор символа
+    инструмента в консоли перед стартом, брокер сразу live; если включён — процесс
+    всегда стартует в paper, а переключение на реальный счёт происходит кнопкой
+    "Демо/Реал" в Telegram с отдельным подтверждением, в любой момент, а не только
+    при старте (execution/broker_switch.py::BrokerSwitch).
     """
     load_dotenv()
     logger = configure_json_logging(log_path=log_path)
@@ -478,8 +485,28 @@ def live_run(
     strategy = EmaCrossStrategy(params)
 
     init_db(db_path)
-    broker: Broker
 
+    telegram_config = load_telegram_config(telegram_config_path)
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    telegram_enabled = bool(telegram_config.enabled and bot_token and chat_id)
+
+    paper_broker = PaperBroker(
+        db_path=db_path,
+        symbol=cfg.symbol,
+        strategy_name=params.model_dump_json(),
+        initial_capital=initial_capital,
+        taker_fee=cfg.commission.taker,
+        slippage_pct=cfg.slippage_pct,
+    )
+
+    # Реальный брокер конструируется по двум статическим предохранителям (--live,
+    # dry_run: false), как и раньше, но это больше не означает "сразу торговать" —
+    # это делает реальный счёт ДОСТУПНЫМ для переключения (Фаза 8, BrokerSwitch).
+    # Третий предохранитель (подтверждение) остаётся: в консоли, если Telegram
+    # выключен (переключить рантаймом тогда всё равно нечем), или кнопкой в
+    # Telegram ("Да, торгую реальными деньгами"), если он включён.
+    live_broker: Broker | None = None
     if live:
         if execution_config.dry_run:
             typer.echo(
@@ -487,12 +514,6 @@ def live_run(
                 "Live-торговля не включена — это осознанный второй предохранитель, "
                 "измените execution.yaml, если действительно собираетесь торговать реально."
             )
-            raise typer.Exit(code=1)
-
-        typer.echo(f"ВНИМАНИЕ: сейчас будут исполняться РЕАЛЬНЫЕ ордера на Bybit для {cfg.symbol}.")
-        confirmation = typer.prompt(f"Наберите '{cfg.symbol}' для подтверждения")
-        if confirmation != cfg.symbol:
-            typer.echo("Подтверждение не совпало. Остановлено.")
             raise typer.Exit(code=1)
 
         api_key = os.environ.get("BYBIT_API_KEY")
@@ -503,40 +524,49 @@ def live_run(
             )
             raise typer.Exit(code=1)
 
-        broker = BybitBroker(
+        live_broker = BybitBroker(
             api_key=api_key,
             api_secret=api_secret,
             testnet=cfg.testnet,
             category=cfg.category,
             execution_config=execution_config,
-        )
-        mode = "LIVE"
-    else:
-        broker = PaperBroker(
             db_path=db_path,
-            symbol=cfg.symbol,
-            strategy_name=params.model_dump_json(),
-            initial_capital=initial_capital,
-            taker_fee=cfg.commission.taker,
-            slippage_pct=cfg.slippage_pct,
         )
-        mode = "dry-run (paper)"
 
-    initial_equity = broker.get_equity()
+        if not telegram_enabled:
+            typer.echo(
+                f"ВНИМАНИЕ: сейчас будут исполняться РЕАЛЬНЫЕ ордера на Bybit для {cfg.symbol}."
+            )
+            confirmation = typer.prompt(f"Наберите '{cfg.symbol}' для подтверждения")
+            if confirmation != cfg.symbol:
+                typer.echo("Подтверждение не совпало. Остановлено.")
+                raise typer.Exit(code=1)
+
+    broker_switch = BrokerSwitch(
+        paper=paper_broker, live=live_broker, symbol=cfg.symbol, db_path=db_path
+    )
+    if live and not telegram_enabled:
+        # Без Telegram нет кнопки, которой переключать позже — активируем сразу, как
+        # раньше (сверка с биржей внутри switch_to_live как и в прошлой версии).
+        switch_result = broker_switch.switch_to_live()
+        if not switch_result.matches:
+            typer.echo(f"РАСХОЖДЕНИЕ ПРИ СВЕРКЕ: {switch_result.detail}. Торговля не начата.")
+            raise typer.Exit(code=1)
+
+    initial_equity = broker_switch.get_equity()
     risk_manager = RiskManager(risk_config, initial_equity)
     storage_path = Path("data/raw") / f"{cfg.symbol}_{cfg.timeframe}.parquet"
 
+    mode = "LIVE" if broker_switch.active_mode() == "live" else "dry-run (paper)"
     typer.echo(
         f"Режим: {mode}. {cfg.symbol} {cfg.timeframe}, эквити={initial_equity:.2f}, "
         f"опрос каждые {execution_config.poll_interval_sec}с."
     )
 
-    broker_mode = "live" if live else "paper"
-
-    telegram_config = load_telegram_config(telegram_config_path)
-    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-    telegram_enabled = bool(telegram_config.enabled and bot_token and chat_id)
+    default_settings = default_agent_settings(
+        symbol=cfg.symbol, strategy_params=params, risk_config=risk_config
+    )
+    load_agent_settings(db_path, default=default_settings)  # засеивает таблицу, если пуста
 
     state: TradingState | None = None
     notifier: TelegramNotifier | None = None
@@ -549,15 +579,17 @@ def live_run(
         notifier = TelegramNotifier(client=client, chat_id=chat_id, logger=logger)
         state = TradingState(
             symbol=cfg.symbol,
-            mode=broker_mode,
-            broker=broker,
+            mode=broker_switch.active_mode(),
+            broker=broker_switch,
             risk_manager=risk_manager,
             db_path=db_path,
+            broker_switch=broker_switch,
         )
         listener = TelegramCommandListener(
             client=client,
             allowed_chat_id=chat_id,
             state=state,
+            broker_switch=broker_switch,
             poll_interval_sec=telegram_config.command_poll_interval_sec,
             logger=logger,
         )
@@ -591,7 +623,7 @@ def live_run(
             level=level,
             bar_time=str(result.bar_time),
             symbol=cfg.symbol,
-            mode=broker_mode,
+            mode=broker_switch.active_mode(),
             signal=result.signal,
             action=result.action,
             reason=result.reason,
@@ -609,7 +641,7 @@ def live_run(
             state.should_alert(None)  # сбрасывает дедупликацию halt/reject после нормализации
 
     def _write_heartbeat(iteration: int) -> None:
-        write_heartbeat(db_path, mode=broker_mode, iteration=iteration)
+        write_heartbeat(db_path, mode=broker_switch.active_mode(), iteration=iteration)
 
     def _snapshot_live_equity(equity: float) -> None:
         # PaperBroker пишет свои снимки сама (см. run_live_loop); этот колбэк — для
@@ -619,7 +651,7 @@ def live_run(
         try:
             conn.execute(
                 "INSERT INTO equity_snapshots (ts, equity, mode) VALUES (?, ?, ?)",
-                (datetime.now(UTC).isoformat(), equity, broker_mode),
+                (datetime.now(UTC).isoformat(), equity, broker_switch.active_mode()),
             )
             conn.commit()
         finally:
@@ -642,13 +674,15 @@ def live_run(
             db_path=db_path,
             strategy=strategy,
             risk_manager=risk_manager,
-            broker=broker,
+            broker=broker_switch,
             poll_interval_sec=execution_config.poll_interval_sec,
             on_reconciliation=_log_reconciliation,
             on_decision=_log_decision,
             on_heartbeat=_write_heartbeat,
             on_equity_snapshot=_snapshot_live_equity,
             is_trading_paused=(state.is_paused if state is not None else (lambda: False)),
+            get_broker_mode=broker_switch.active_mode,
+            get_agent_settings=lambda: load_agent_settings(db_path, default=default_settings),
             max_iterations=max_iterations,
         )
     finally:

@@ -19,13 +19,19 @@ from tradingbot.risk.manager import RiskManager
 class FakeTelegramClient:
     def __init__(self, *, updates: list[list[dict[str, Any]]] | None = None) -> None:
         self.sent: list[tuple[str, str]] = []
+        self.reply_markups: list[Any] = []
+        self.answered_callbacks: list[tuple[str, str | None]] = []
         self._update_batches = updates or []
         self.send_should_fail = False
 
-    def send_message(self, chat_id: str, text: str) -> None:
+    def send_message(self, chat_id: str, text: str, *, reply_markup: Any = None) -> None:
         if self.send_should_fail:
             raise RuntimeError("network down")
         self.sent.append((chat_id, text))
+        self.reply_markups.append(reply_markup)
+
+    def answer_callback_query(self, callback_query_id: str, *, text: str | None = None) -> None:
+        self.answered_callbacks.append((callback_query_id, text))
 
     def get_updates(self, *, offset: int | None, timeout_sec: float) -> list[dict[str, Any]]:
         if self._update_batches:
