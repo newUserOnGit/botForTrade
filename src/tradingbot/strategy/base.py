@@ -27,6 +27,7 @@ class Strategy(ABC):
     def __init__(self) -> None:
         self._cache_id: int | None = None
         self._positions: pd.Series | None = None
+        self._indicators_cache: pd.DataFrame | None = None
 
     @abstractmethod
     def indicators(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -49,21 +50,33 @@ class Strategy(ABC):
         например, игнорируется, если текущая позиция long или flat.
         """
 
+    def stop_distance(self, df: pd.DataFrame, i: int) -> float | None:
+        """Дистанция стопа в ценовых единицах для сигнала на баре i (например,
+        ATR-based) — переопределяется стратегиями с адаптивным стопом (см.
+        DonchianBreakoutStrategy). По умолчанию None: RiskManager.plan_position
+        использует фиксированный stop_loss_pct из config/risk.yaml, как раньше —
+        это чисто аддитивное расширение, не меняет поведение существующих стратегий
+        (EmaCrossStrategy её не переопределяет)."""
+        return None
+
     def generate(self, df: pd.DataFrame, i: int) -> Signal:
-        if self._cache_id != id(df):
-            self._positions = self._compute_positions(df)
-            self._cache_id = id(df)
+        self._ensure_cache(df)
         assert self._positions is not None
         return cast(Signal, self._positions.iat[i])
 
-    def _compute_positions(self, df: pd.DataFrame) -> pd.Series:
+    def _ensure_cache(self, df: pd.DataFrame) -> None:
+        if self._cache_id != id(df):
+            self._indicators_cache = self.indicators(df)
+            self._positions = self._compute_positions(df, self._indicators_cache)
+            self._cache_id = id(df)
+
+    def _compute_positions(self, df: pd.DataFrame, ind: pd.DataFrame) -> pd.Series:
         """Собирает sticky-позицию одним проходом.
 
         Реализовано через сырые numpy-массивы, а не pandas .iat[] построчно — на 50k+
         баров построчный доступ через pandas на порядок медленнее (look-ahead checker
         гоняет этот пересчёт несколько раз на урезанных срезах, разница ощутима).
         """
-        ind = self.indicators(df)
         long_entry, short_entry = self.entry_signals(df, ind)
         long_exit, short_exit = self.exit_signals(df, ind)
 

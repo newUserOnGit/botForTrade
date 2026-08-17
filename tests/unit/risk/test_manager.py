@@ -56,6 +56,37 @@ def test_plan_position_zero_equity_gives_zero_qty() -> None:
     assert plan.qty == 0.0
 
 
+def test_plan_position_uses_explicit_stop_distance_over_config_pct() -> None:
+    rm = RiskManager(_config(), initial_capital=10_000.0)
+
+    plan = rm.plan_position(equity=10_000.0, entry_price=100.0, side="long", stop_distance=5.0)
+
+    # риск 0.5% * 10000 = 50; stop_distance = 5 (не 100*0.02=2 из конфига); qty = 50/5 = 10
+    assert plan.qty == pytest.approx(10.0)
+    assert plan.stop_loss_price == pytest.approx(95.0)
+
+
+def test_plan_position_explicit_stop_distance_short_side() -> None:
+    rm = RiskManager(_config(), initial_capital=10_000.0)
+
+    plan = rm.plan_position(equity=10_000.0, entry_price=100.0, side="short", stop_distance=5.0)
+
+    assert plan.stop_loss_price == pytest.approx(105.0)
+
+
+def test_plan_position_zero_or_negative_stop_distance_falls_back_to_config() -> None:
+    rm = RiskManager(_config(), initial_capital=10_000.0)
+
+    plan_zero = rm.plan_position(equity=10_000.0, entry_price=100.0, side="long", stop_distance=0.0)
+    plan_negative = rm.plan_position(
+        equity=10_000.0, entry_price=100.0, side="long", stop_distance=-1.0
+    )
+    plan_default = rm.plan_position(equity=10_000.0, entry_price=100.0, side="long")
+
+    assert plan_zero.stop_loss_price == pytest.approx(plan_default.stop_loss_price)
+    assert plan_negative.stop_loss_price == pytest.approx(plan_default.stop_loss_price)
+
+
 def test_plan_position_zero_entry_price_does_not_crash() -> None:
     rm = RiskManager(_config(), initial_capital=10_000.0)
 

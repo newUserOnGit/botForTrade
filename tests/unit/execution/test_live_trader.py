@@ -31,6 +31,19 @@ class FakeStrategy:
         return self.signal
 
 
+class FakeStrategyWithStop(FakeStrategy):
+    """Как FakeStrategy, но дополнительно сообщает фиксированную (для теста)
+    дистанцию стопа — проверяет, что run_decision_cycle реально передаёт её в
+    RiskManager.plan_position вместо stop_loss_pct из конфига."""
+
+    def __init__(self, signal: str, stop_distance: float) -> None:
+        super().__init__(signal)
+        self._stop_distance = stop_distance
+
+    def stop_distance(self, df: pd.DataFrame, i: int) -> float:
+        return self._stop_distance
+
+
 class FakeBroker:
     def __init__(self, *, position: BrokerPosition, equity: float) -> None:
         self._position = position
@@ -96,6 +109,26 @@ def test_opens_position_when_flat_and_signal_appears() -> None:
     assert len(broker.orders) == 1
     assert broker.orders[0].side == "buy"
     assert broker.orders[0].qty == pytest.approx(25.0)
+
+
+def test_strategy_stop_distance_overrides_config_stop_loss_pct() -> None:
+    broker = FakeBroker(
+        position=BrokerPosition(symbol="BTCUSDT", side="flat", qty=0.0, entry_price=None),
+        equity=10_000.0,
+    )
+
+    result = run_decision_cycle(
+        df=_df(),
+        strategy=FakeStrategyWithStop("long", stop_distance=5.0),
+        risk_manager=_risk_manager(),
+        broker=broker,
+        symbol="BTCUSDT",
+        reference_price=100.0,
+    )
+
+    # риск 0.5% * 10000 = 50; stop_distance=5 (не 100*0.02=2 из конфига) -> qty = 50/5 = 10
+    assert result.action == "opened"
+    assert broker.orders[0].qty == pytest.approx(10.0)
 
 
 def test_closes_position_when_signal_flips_to_flat() -> None:

@@ -138,8 +138,13 @@ def run_decision_cycle(
                 bar_time=bar_time, signal=target, action="rejected", reason=decision.reason
             )
 
+        stop_distance_fn = getattr(strategy, "stop_distance", None)
+        stop_distance = stop_distance_fn(df, i) if stop_distance_fn is not None else None
         plan = risk_manager.plan_position(
-            equity=sizing_equity, entry_price=reference_price, side=target
+            equity=sizing_equity,
+            entry_price=reference_price,
+            side=target,
+            stop_distance=stop_distance,
         )
         if plan.qty <= 0:
             return DecisionResult(

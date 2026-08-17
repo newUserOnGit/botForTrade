@@ -43,6 +43,7 @@ from tradingbot.risk.config import load_risk_config
 from tradingbot.risk.manager import RiskManager
 from tradingbot.risk.risk_backtest import run_risk_managed_backtest
 from tradingbot.strategy.ema_cross import EmaCrossStrategy, load_ema_cross_params
+from tradingbot.strategy.registry import load_strategy
 from tradingbot.validation.holdout import split_holdout
 from tradingbot.validation.monte_carlo import run_monte_carlo
 from tradingbot.validation.param_grid import build_param_grid
@@ -142,25 +143,39 @@ def backtest_run(
         help="Без риск-менеджмента: вся equity на сделку, без стопа (поведение Фазы 2-3, "
         "для сравнения/отладки — не для решений о реальной торговле).",
     ),
+    report_path: Path | None = typer.Option(
+        None,
+        "--report",
+        help="Путь к HTML-отчёту. По умолчанию reports/backtest_{symbol}_{timeframe}.html — "
+        "ОБЩИЙ для всех стратегий на этот symbol/timeframe. При сравнении нескольких "
+        "стратегий указывайте разные пути, иначе прогоны затрут отчёты друг друга.",
+    ),
+    baseline_path: Path | None = typer.Option(
+        None,
+        "--baseline",
+        help="Путь к baseline JSON для дневного автоотчёта/regression-check. По умолчанию "
+        "reports/backtest_baseline_{symbol}_{timeframe}.json — тот же файл читает "
+        "`report daily`/`backtest regression-check` для ЖИВОГО бота. Если тестируете "
+        "стратегию, которая сейчас не торгует live, указывайте отдельный путь, иначе "
+        "затрёте прод-baseline (это уже случалось).",
+    ),
 ) -> None:
-    """Прогоняет бэктест референсной EMA-crossover стратегии и пишет HTML-отчёт.
+    """Прогоняет бэктест стратегии (по name: в --strategy YAML, см. strategy/registry.py)
+    и пишет HTML-отчёт.
 
     По умолчанию сайзинг позиции и стоп-лосс считает RiskManager (config/risk.yaml) —
-    это тот же путь, которым будет торговать live-исполнение в Фазе 6. Перед запуском
+    это тот же путь, которым торгует live-исполнение (Фаза 6). Перед запуском
     обязательно проверяет стратегию на look-ahead bias — расхождение останавливает
     бэктест, чтобы не публиковать метрики по стратегии, которая подсматривает в будущее.
     """
     cfg = load_exchange_config(config_path)
-    params = load_ema_cross_params(strategy_path)
-    strategy = EmaCrossStrategy(params)
+    strategy, warmup_bars = load_strategy(strategy_path)
 
     storage_path = Path("data/raw") / f"{cfg.symbol}_{cfg.timeframe}.parquet"
     df = read_ohlcv_parquet(storage_path)
     if df.empty:
         typer.echo("Нет данных — сначала выполните `tradingbot data pull`.")
         raise typer.Exit(code=1)
-
-    warmup_bars = params.trend_filter_period
 
     typer.echo("Проверяю стратегию на look-ahead bias...")
     lookahead_result = find_lookahead_bias(strategy, df, warmup_bars=warmup_bars)
@@ -192,13 +207,15 @@ def backtest_run(
     for warning in sanity_warnings(metrics):
         typer.echo(f"ВНИМАНИЕ: {warning}")
 
-    report_path = Path("reports") / f"backtest_{cfg.symbol}_{cfg.timeframe}.html"
+    report_path = report_path or Path("reports") / f"backtest_{cfg.symbol}_{cfg.timeframe}.html"
     write_backtest_report_html(
         result, metrics, df, report_path, symbol=cfg.symbol, timeframe=cfg.timeframe
     )
 
     if not no_risk:
-        baseline_path = Path("reports") / f"backtest_baseline_{cfg.symbol}_{cfg.timeframe}.json"
+        baseline_path = baseline_path or (
+            Path("reports") / f"backtest_baseline_{cfg.symbol}_{cfg.timeframe}.json"
+        )
         write_baseline_metrics(
             baseline_path, symbol=cfg.symbol, timeframe=cfg.timeframe, metrics=metrics
         )

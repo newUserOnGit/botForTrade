@@ -23,6 +23,19 @@ class ScriptedStrategy:
         return self._last
 
 
+class ScriptedStrategyWithStop(ScriptedStrategy):
+    """Как ScriptedStrategy, но дополнительно сообщает свою (фиксированную для теста)
+    ATR-подобную дистанцию стопа — проверяет, что run_risk_managed_backtest реально
+    её подхватывает вместо stop_loss_pct из конфига."""
+
+    def __init__(self, signals: dict[int, Signal], stop_distance: float) -> None:
+        super().__init__(signals)
+        self._stop_distance = stop_distance
+
+    def stop_distance(self, df: pd.DataFrame, i: int) -> float:
+        return self._stop_distance
+
+
 def _make_df(bars: list[tuple[str, float, float, float, float]]) -> pd.DataFrame:
     rows = [
         {
@@ -71,6 +84,28 @@ def test_position_sized_from_risk_not_full_equity() -> None:
 
     # риск 0.5% от 10000 = 50; стоп 2% от 100 = 2; qty = 50/2 = 25 — не 100 (вся equity/цена)
     assert result.trades[0].qty == pytest.approx(25.0)
+
+
+def test_strategy_stop_distance_overrides_config_stop_loss_pct() -> None:
+    bars = [
+        ("2024-01-01T00:00:00Z", 100, 100, 100, 100),
+        ("2024-01-01T01:00:00Z", 100, 100, 100, 100),
+        ("2024-01-01T02:00:00Z", 100, 100, 100, 100),
+        ("2024-01-01T03:00:00Z", 100, 100, 100, 100),
+    ]
+    df = _make_df(bars)
+    config = BacktestConfig(initial_capital=10_000.0, taker_fee=0.0, slippage_pct=0.0)
+    # config stop_loss_pct=0.02 дал бы стоп 98 и qty=25; stop_distance=5.0 -> стоп 95, qty=10
+    rm = RiskManager(_risk_config(stop_loss_pct=0.02), config.initial_capital)
+
+    result = run_risk_managed_backtest(
+        df,
+        ScriptedStrategyWithStop({0: "long", 1: "flat"}, stop_distance=5.0),
+        risk_manager=rm,
+        backtest_config=config,
+    )
+
+    assert result.trades[0].qty == pytest.approx(10.0)
 
 
 def test_stop_loss_closes_position_before_strategy_signal() -> None:

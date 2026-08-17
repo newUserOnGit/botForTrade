@@ -132,6 +132,11 @@ def run_risk_managed_backtest(
     Дублирующий серверный стоп на бирже (spec: "стоп-лосс в каждой сделке + дублирующий
     серверный стоп") — задача execution-слоя (Фаза 6): бэктест может проверить только
     свою собственную стоп-логику, не факт исполнения реального ордера на бирже.
+
+    Если strategy реализует stop_distance(df, i) (см. Strategy.stop_distance —
+    опционально, например ATR-based у DonchianBreakoutStrategy), он передаётся в
+    RiskManager.plan_position и переопределяет фиксированный stop_loss_pct из
+    config/risk.yaml для этой конкретной сделки.
     """
     if len(df) < backtest_config.warmup_bars + 2:
         raise ValueError("недостаточно баров для бэктеста")
@@ -170,8 +175,15 @@ def run_risk_managed_backtest(
             if target != "flat":
                 decision = risk_manager.can_open_position(state.equity)
                 if decision.allowed:
+                    stop_distance_fn = getattr(strategy, "stop_distance", None)
+                    stop_distance = (
+                        stop_distance_fn(df, i) if stop_distance_fn is not None else None
+                    )
                     plan = risk_manager.plan_position(
-                        equity=state.equity, entry_price=exec_open, side=target
+                        equity=state.equity,
+                        entry_price=exec_open,
+                        side=target,
+                        stop_distance=stop_distance,
                     )
                     if plan.qty > 0:
                         _open_position(

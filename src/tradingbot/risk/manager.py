@@ -94,25 +94,38 @@ class RiskManager:
             return RiskDecision(False, "эквити <= 0, торговать нечем")
         return RiskDecision(True)
 
-    def plan_position(self, *, equity: float, entry_price: float, side: Signal) -> PositionPlan:
+    def plan_position(
+        self,
+        *,
+        equity: float,
+        entry_price: float,
+        side: Signal,
+        stop_distance: float | None = None,
+    ) -> PositionPlan:
         """qty от риска на сделку: срабатывание стопа стоит ровно risk_per_trade_pct
         от equity. Дополнительно капается лимитом экспозиции на инструмент (при
-        default 100% это равносильно жёсткому 1x — плечо в проекте отключено)."""
+        default 100% это равносильно жёсткому 1x — плечо в проекте отключено).
+
+        stop_distance (в ценовых единицах, не в процентах) — опциональная дистанция
+        стопа от стратегии (например, ATR-based, см. Strategy.stop_distance). Если не
+        задана или <= 0, используется фиксированный stop_loss_pct из config/risk.yaml
+        — прежнее поведение, обратная совместимость для стратегий без своего стопа."""
         if entry_price <= 0 or equity <= 0:
             return PositionPlan(qty=0.0, stop_loss_price=entry_price)
 
-        stop_distance = entry_price * self.config.stop_loss_pct
+        distance = (
+            stop_distance
+            if stop_distance is not None and stop_distance > 0
+            else entry_price * self.config.stop_loss_pct
+        )
         risk_amount = equity * self.config.risk_per_trade_pct
-        qty_from_risk = risk_amount / stop_distance if stop_distance > 0 else 0.0
+        qty_from_risk = risk_amount / distance if distance > 0 else 0.0
 
         max_notional = equity * self.config.max_exposure_per_symbol_pct
         qty = min(qty_from_risk, max_notional / entry_price, equity / entry_price)
         qty = max(qty, 0.0)
 
-        if side == "long":
-            stop_loss_price = entry_price * (1 - self.config.stop_loss_pct)
-        else:
-            stop_loss_price = entry_price * (1 + self.config.stop_loss_pct)
+        stop_loss_price = entry_price - distance if side == "long" else entry_price + distance
 
         return PositionPlan(qty=qty, stop_loss_price=stop_loss_price)
 
