@@ -1,0 +1,18 @@
+# Копия exchange.yaml для Bybit Demo Trading (api-demo.bybit.com) — НЕ то же самое,
+# что testnet.bybit.com (см. config/exchange.testnet.yaml): Demo Trading использует
+# реальный аккаунт bybit.com с виртуальным балансом, отдельные API-ключи создаются
+# в разделе Demo Trading на bybit.com, не на testnet.bybit.com.
+exchange: bybit
+category: linear
+symbol: BTCUSDT
+testnet: false
+demo: true              # единственное значимое отличие от config/exchange.yaml
+timeframe: 1h
+
+commission:
+  taker: 0.00055
+  maker: 0.0002
+
+slippage_pct: 0.0005
+
+backfill_start: "2020-03-25"

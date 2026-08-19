@@ -1,0 +1,15 @@
+# Копия exchange.yaml для testnet-проверки (testnet.bybit.com) — используется через
+# --config, прод-файл (config/exchange.yaml, testnet: false) не трогаем.
+exchange: bybit
+category: linear      # linear = USDT Perpetual
+symbol: BTCUSDT
+testnet: true            # единственное отличие от config/exchange.yaml
+timeframe: 1h
+
+commission:
+  taker: 0.00055
+  maker: 0.0002
+
+slippage_pct: 0.0005
+
+backfill_start: "2020-03-25"

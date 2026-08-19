@@ -89,9 +89,10 @@ class BybitBroker:
         sleep: Callable[[float], None] = time.sleep,
         http_client: BybitHttpClient | None = None,
         db_path: Path | None = None,
+        demo: bool = False,
     ) -> None:
         self._http: BybitHttpClient = http_client or HTTP(
-            api_key=api_key, api_secret=api_secret, testnet=testnet
+            api_key=api_key, api_secret=api_secret, testnet=testnet, demo=demo
         )
         self._category = category
         self._config = execution_config

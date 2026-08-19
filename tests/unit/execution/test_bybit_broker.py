@@ -106,6 +106,28 @@ def _broker(
     )
 
 
+def test_demo_flag_selects_demo_trading_endpoint() -> None:
+    """Без http_client BybitBroker сам строит pybit.HTTP — проверяем, что demo=True
+    даёт домен api-demo (Bybit Demo Trading), а не api-testnet/api (обычный testnet/
+    mainnet). Только построение URL — сети не бывает (pybit не стучится наружу в
+    __init__)."""
+    broker_demo = BybitBroker(
+        api_key="x",
+        api_secret="y",
+        testnet=False,
+        demo=True,
+        category="linear",
+        execution_config=_execution_config(),
+    )
+    broker_mainnet = BybitBroker(
+        api_key="x", api_secret="y", testnet=False, category="linear",
+        execution_config=_execution_config(),
+    )
+
+    assert "api-demo" in broker_demo._http.endpoint  # type: ignore[attr-defined]
+    assert "api-demo" not in broker_mainnet._http.endpoint  # type: ignore[attr-defined]
+
+
 def test_place_order_success_fetches_filled_status() -> None:
     http = FakeHttpClient()
     http.order_history["oid-1"] = {

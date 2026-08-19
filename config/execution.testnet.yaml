@@ -1,0 +1,14 @@
+# Копия execution.yaml для testnet-проверки — единственное отличие: dry_run: false
+# (иначе --live откажется активировать брокера). Прод-файл (config/execution.yaml,
+# dry_run: true) не трогаем — используется через --execution-config.
+dry_run: false
+
+poll_interval_sec: 30
+
+order_max_retries: 5
+order_retry_initial_delay_sec: 0.5
+order_retry_max_delay_sec: 30.0
+
+ws_reconnect_initial_delay_sec: 1.0
+ws_reconnect_max_delay_sec: 60.0
+ws_heartbeat_timeout_sec: 30.0

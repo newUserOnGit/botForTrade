@@ -545,6 +545,7 @@ def live_run(
             api_key=api_key,
             api_secret=api_secret,
             testnet=cfg.testnet,
+            demo=cfg.demo,
             category=cfg.category,
             execution_config=execution_config,
             db_path=db_path,

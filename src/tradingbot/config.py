@@ -17,6 +17,10 @@ class ExchangeConfig(BaseModel):
     category: str
     symbol: str
     testnet: bool
+    # Demo Trading (api-demo.bybit.com) — отдельно от testnet.bybit.com: использует
+    # реальный аккаунт bybit.com с виртуальным балансом. Ключи из testnet.bybit.com и
+    # Demo Trading НЕ взаимозаменяемы (см. pybit HTTP(testnet=..., demo=...)).
+    demo: bool = False
     timeframe: str
     commission: CommissionConfig
     slippage_pct: float
